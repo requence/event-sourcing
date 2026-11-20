@@ -9,19 +9,49 @@ const HOUR = 60 * 60 * 1000
 const DEFAULT_GRACE_PERIOD = 24 * HOUR
 const DEFAULT_REWRAP_INTERVAL = 5 * 60 * 1000
 const REWRAP_BATCH_SIZE = 100
+export const DEFAULT_KEY_CACHE_TTL = 5 * 60 * 1000
 
 /** Cache of plaintext data keys. An unbounded Map for now; an LRU can replace it. */
 export interface KeyCache {
+  /** The cached key, or undefined if it is missing or has expired. */
   get(keyId: string): Buffer | undefined
   set(keyId: string, key: Buffer): void
   delete(keyId: string): void
 }
 
-export function createMapKeyCache(): KeyCache {
-  const keys = new Map<string, Buffer>()
+/**
+ * A Map-backed key cache whose entries expire `ttl` milliseconds after they
+ * were stored. The TTL is the safety net for missed invalidation messages: a
+ * destroyed key is served from another instance's cache for at most `ttl`.
+ */
+export function createMapKeyCache({
+  ttl = DEFAULT_KEY_CACHE_TTL,
+  now = Date.now,
+}: {
+  /** Milliseconds an entry stays valid; false keeps entries until evicted. */
+  ttl?: number | false
+  now?: () => number
+} = {}): KeyCache {
+  if (ttl !== false && (!Number.isFinite(ttl) || ttl <= 0)) {
+    throw new Error('the key cache TTL must be a positive number or false')
+  }
+  const keys = new Map<string, { key: Buffer; expiresAt: number }>()
   return {
-    get: (keyId) => keys.get(keyId),
-    set: (keyId, key) => void keys.set(keyId, key),
+    get(keyId) {
+      const entry = keys.get(keyId)
+      if (!entry) {
+        return undefined
+      }
+      if (entry.expiresAt <= now()) {
+        keys.delete(keyId)
+        return undefined
+      }
+      return entry.key
+    },
+    set(keyId, key) {
+      const expiresAt = ttl === false ? Infinity : now() + ttl
+      keys.set(keyId, { key, expiresAt })
+    },
     delete: (keyId) => void keys.delete(keyId),
   }
 }
@@ -59,6 +89,7 @@ export function createKeyManager({
   masterKeys,
   keyStore,
   invalidation = noopKeyInvalidation(),
+  onInvalidated,
   cache = createMapKeyCache(),
   gracePeriod = DEFAULT_GRACE_PERIOD,
   rewrapInterval = DEFAULT_REWRAP_INTERVAL,
@@ -68,6 +99,12 @@ export function createKeyManager({
   masterKeys: Buffer[]
   keyStore: KeyStore
   invalidation?: KeyInvalidationBus
+  /**
+   * Called after a key ID delivered by the bus was evicted, e.g. to drop
+   * derived state. Errors are logged, not thrown.
+   */
+  onInvalidated?: (keyId: string) => void | Promise<void>
+  /** Defaults to a Map cache with a 5 minute TTL. */
   cache?: KeyCache
   /** Milliseconds before a newly added master key wraps new keys. */
   gracePeriod?: number
@@ -99,13 +136,29 @@ export function createKeyManager({
     cache.delete(keyId)
   }
 
-  // Nothing is cached before the subscription is active, so no eviction is missed.
-  const subscribed = Promise.resolve(invalidation.subscribe(evict))
+  function invalidated(keyId: string) {
+    evict(keyId)
+    if (onInvalidated) {
+      void (async () => onInvalidated(keyId))().catch((error) =>
+        console.warn(`handling the destroyed key "${keyId}" failed`, error),
+      )
+    }
+  }
 
+  let subscribed: Promise<void> | undefined
   let started: Promise<void> | undefined
   let rewrapping: Promise<number> | undefined
 
   async function doStart() {
+    // Every cache access waits for start(), so nothing is cached before the
+    // subscription is active and no eviction is missed. A failed subscription
+    // is retried with the next start.
+    subscribed ??= Promise.resolve(invalidation.subscribe(invalidated)).catch(
+      (error) => {
+        subscribed = undefined
+        throw error
+      },
+    )
     await subscribed
     const registeredAt = now()
     for (const masterKey of keyring) {

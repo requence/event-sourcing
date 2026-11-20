@@ -31,7 +31,11 @@ import {
   createEventDecryptor,
   encryptEventPayload,
 } from './encryption/eventCrypto.ts'
-import { type KeyManager, createKeyManager } from './encryption/keyManager.ts'
+import {
+  type KeyManager,
+  createKeyManager,
+  createMapKeyCache,
+} from './encryption/keyManager.ts'
 import type { KeyInvalidationBus, KeyStore } from './encryption/keyStore.ts'
 import lock, { type LockCreator } from './lock.ts'
 import { withRefreshing } from './refresh.ts'
@@ -125,8 +129,18 @@ export type EncryptionOptions = {
    */
   masterKeyGracePeriod?: number
   keyStore: KeyStore
-  /** Tells other instances about destroyed keys. Defaults to a no-op. */
+  /**
+   * Tells other instances about destroyed keys, so they evict the key and
+   * drop the snapshots of their own affected projections. Defaults to a
+   * no-op, which is only correct for a single instance.
+   */
   invalidation?: KeyInvalidationBus
+  /**
+   * Milliseconds a data key stays in an instance's cache. Bounds how long a
+   * destroyed key stays usable on another instance if its invalidation
+   * message was missed. Defaults to 5 minutes; false never expires keys.
+   */
+  keyCacheTtl?: number | false
 }
 
 interface BaseEventStoreParams<Root extends AnyAggregateRoot> {
@@ -191,7 +205,9 @@ export type EventStore<
   ): Promise<Awaited<ReturnType<T>>>
   /**
    * Destroys the data key of `keyId` (crypto-shredding). Once resolved, every
-   * field encrypted under it reads as `null` in this process.
+   * field encrypted under it reads as `null` in this process, and snapshots
+   * of projections registered here that handle an encrypted field are gone.
+   * Other instances learn about it through `encryption.invalidation`.
    */
   destroyKey(keyId: string): Promise<void>
   /** Decrypts a raw event as loaded from storage, e.g. for exports. */
@@ -260,6 +276,9 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
         gracePeriod: params.encryption.masterKeyGracePeriod,
         keyStore: params.encryption.keyStore,
         invalidation: params.encryption.invalidation,
+        cache: createMapKeyCache({ ttl: params.encryption.keyCacheTtl }),
+        // another instance destroyed a key
+        onInvalidated: () => dropSnapshotsWithEncryptedFields(),
       })
     : null
   // only stores with encrypted fields pay for decryption
@@ -497,6 +516,28 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
           ),
         )
 
+  /**
+   * Projection state may hold plaintext. Drops the snapshots of every
+   * projection registered here that handles an encrypted field, so they are
+   * rebuilt from events, where destroyed fields read as null. Idempotent.
+   */
+  const dropSnapshotsWithEncryptedFields = async () => {
+    const snapshot = params.projectionSnapshot
+    if (!snapshot) {
+      return
+    }
+    await Promise.all(
+      projections
+        .entries()
+        .filter(
+          ([, projection]) =>
+            projection.hasSnapshots() &&
+            handlesEncryptedFields(projection.getRelatedStreamEvents()),
+        )
+        .map(([name]) => snapshot.delete({ projection: name })),
+    )
+  }
+
   const initialize = async () => {
     assertEncryptionConfigured()
     await keyManager?.start()
@@ -655,25 +696,9 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
           'Cannot destroy a key because the event store has no encryption configured.',
         )
       }
-      // evicts the local cache before resolving
+      // evicts the local cache and notifies other instances before resolving
       await keyManager.destroy(keyId)
-
-      // Projection state may hold plaintext. Snapshots of every projection
-      // that handles an encrypted field are dropped, so they are rebuilt
-      // from events, where the destroyed fields read as null.
-      const snapshot = params.projectionSnapshot
-      if (snapshot) {
-        await Promise.all(
-          projections
-            .entries()
-            .filter(
-              ([, projection]) =>
-                projection.hasSnapshots() &&
-                handlesEncryptedFields(projection.getRelatedStreamEvents()),
-            )
-            .map(([name]) => snapshot.delete({ projection: name })),
-        )
-      }
+      await dropSnapshotsWithEncryptedFields()
     },
     async decryptEvent(event) {
       assertEncryptionConfigured()

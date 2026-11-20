@@ -2,7 +2,7 @@ import { describe, expect, it, spyOn } from 'bun:test'
 
 import { memoryKeyStore } from '../memory/keyStore.ts'
 import { generateDataKey, masterKeyId, unwrapKey } from './crypto.ts'
-import { createKeyManager } from './keyManager.ts'
+import { createKeyManager, createMapKeyCache } from './keyManager.ts'
 import type { KeyInvalidationBus, KeyStore } from './keyStore.ts'
 
 /** In-process bus that delivers every message to every subscriber. */
@@ -372,5 +372,80 @@ describe('master key rotation', () => {
     await Bun.sleep(20)
 
     expect(await keyStore.masterKeyIdsInUse()).toEqual([masterKeyId(newKey)])
+  })
+})
+
+describe('createMapKeyCache', () => {
+  it('expires entries after the TTL', () => {
+    let time = 0
+    const cache = createMapKeyCache({ ttl: 100, now: () => time })
+    const key = generateDataKey()
+    cache.set('user:1', key)
+
+    time = 99
+    expect(cache.get('user:1')).toEqual(key)
+    time = 100
+    expect(cache.get('user:1')).toBeUndefined()
+  })
+
+  it('keeps entries until evicted when the TTL is false', () => {
+    let time = 0
+    const cache = createMapKeyCache({ ttl: false, now: () => time })
+    cache.set('user:1', generateDataKey())
+
+    time = Number.MAX_SAFE_INTEGER
+    expect(cache.get('user:1')).toBeDefined()
+    cache.delete('user:1')
+    expect(cache.get('user:1')).toBeUndefined()
+  })
+
+  it('rejects a non-positive TTL', () => {
+    expect(() => createMapKeyCache({ ttl: 0 })).toThrow()
+  })
+})
+
+describe('createKeyManager invalidation', () => {
+  it('calls onInvalidated for key IDs delivered by the bus', async () => {
+    const bus = memoryBus()
+    const keyStore = memoryKeyStore()
+    const invalidated: string[] = []
+    const a = createKeyManager({
+      masterKeys: [masterKey],
+      keyStore,
+      invalidation: bus,
+    })
+    const b = createKeyManager({
+      masterKeys: [masterKey],
+      keyStore,
+      invalidation: bus,
+      onInvalidated: (keyId) => void invalidated.push(keyId),
+    })
+    await b.start()
+
+    await a.destroy('user:1')
+    expect(invalidated).toEqual(['user:1'])
+  })
+
+  it('retries a failed subscription on the next start', async () => {
+    let attempts = 0
+    const bus: KeyInvalidationBus = {
+      async publish() {},
+      async subscribe() {
+        attempts++
+        if (attempts === 1) {
+          throw new Error('redis unavailable')
+        }
+      },
+    }
+    const manager = createKeyManager({
+      masterKeys: [masterKey],
+      keyStore: memoryKeyStore(),
+      invalidation: bus,
+    })
+
+    await expect(manager.start()).rejects.toThrow('redis unavailable')
+    await manager.start()
+    await manager.start()
+    expect(attempts).toBe(2)
   })
 })
