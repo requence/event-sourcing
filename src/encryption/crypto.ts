@@ -189,3 +189,46 @@ export function loadMasterKey(secret: string | Buffer | undefined): Buffer {
   assertKey(key, 'master key')
   return key
 }
+
+/**
+ * Loads a list of master keys, oldest first. A string is a comma-separated
+ * list of base64 keys (base64 contains no commas). Missing keys behave like
+ * `loadMasterKey(undefined)`.
+ */
+export function loadMasterKeys(
+  secret: string | Buffer | (string | Buffer)[] | undefined,
+): Buffer[] {
+  const secrets =
+    typeof secret === 'string'
+      ? secret
+          .split(',')
+          .map((part) => part.trim())
+          .filter(Boolean)
+      : secret === undefined
+        ? []
+        : Array.isArray(secret)
+          ? secret
+          : [secret]
+  if (secrets.length === 0) {
+    return [loadMasterKey(undefined)]
+  }
+  const keys = secrets.map((s) => loadMasterKey(s))
+  const ids = new Set(keys.map(masterKeyId))
+  if (ids.size !== keys.length) {
+    throw new Error('master keys must not contain the same key twice')
+  }
+  return keys
+}
+
+/**
+ * Identifies a master key without revealing it: a truncated SHA-256 of the
+ * key. Stored with every key it wraps, so the order of the master key list
+ * does not matter.
+ */
+export function masterKeyId(masterKey: Buffer): string {
+  return createHash('sha256')
+    .update('@requence/event-sourcing master key id:')
+    .update(masterKey)
+    .digest('hex')
+    .slice(0, 16)
+}

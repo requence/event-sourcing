@@ -1,5 +1,9 @@
-/** A data key wrapped with the master key; drivers never see plaintext keys. */
-export type WrappedKey = { wrapped: string; masterKeyVersion: number }
+/** A data key wrapped with a master key; drivers never see plaintext keys. */
+export type WrappedKey = {
+  wrapped: string
+  /** Fingerprint of the master key that wrapped it, see `masterKeyId`. */
+  masterKeyId: string
+}
 
 export interface KeyStore {
   /** The wrapped key, or null. Never creates a key. */
@@ -8,6 +12,24 @@ export interface KeyStore {
   putIfAbsent(keyId: string, key: WrappedKey): Promise<WrappedKey>
   /** Deletes the key. Must be idempotent. */
   destroy(keyId: string): Promise<void>
+  /**
+   * Records that a master key was seen. The first registration wins;
+   * returns the stored time it was first seen.
+   */
+  registerMasterKey(masterKeyId: string, seenAt: Date): Promise<Date>
+  /** The distinct master key IDs the stored keys are wrapped with. */
+  masterKeyIdsInUse(): Promise<string[]>
+  /**
+   * Rewraps up to `limit` keys wrapped with one of the `from` master keys.
+   * A key must only be updated while it is still wrapped with the master key
+   * it was read with. Returns how many keys it handled; 0 means none are left
+   * (or all remaining ones are being handled by another instance).
+   */
+  rewrap(
+    from: string[],
+    limit: number,
+    rewrap: (keyId: string, key: WrappedKey) => WrappedKey,
+  ): Promise<number>
 }
 
 /** Tells other instances that a key ID's key was destroyed. */

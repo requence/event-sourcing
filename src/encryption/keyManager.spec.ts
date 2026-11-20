@@ -1,7 +1,7 @@
 import { describe, expect, it, spyOn } from 'bun:test'
 
 import { memoryKeyStore } from '../memory/keyStore.ts'
-import { generateDataKey } from './crypto.ts'
+import { generateDataKey, masterKeyId, unwrapKey } from './crypto.ts'
 import { createKeyManager } from './keyManager.ts'
 import type { KeyInvalidationBus, KeyStore } from './keyStore.ts'
 
@@ -24,13 +24,16 @@ const masterKey = generateDataKey()
 
 describe('createKeyManager', () => {
   it('returns null for a key ID without a key', async () => {
-    const manager = createKeyManager({ masterKey, keyStore: memoryKeyStore() })
+    const manager = createKeyManager({
+      masterKeys: [masterKey],
+      keyStore: memoryKeyStore(),
+    })
     expect(await manager.getKey('user:1')).toBeNull()
   })
 
   it('creates a key once and returns it afterwards', async () => {
     const keyStore = memoryKeyStore()
-    const manager = createKeyManager({ masterKey, keyStore })
+    const manager = createKeyManager({ masterKeys: [masterKey], keyStore })
 
     const created = await manager.getOrCreateKey('user:1')
     expect(created).toHaveLength(32)
@@ -38,14 +41,14 @@ describe('createKeyManager', () => {
     expect(await manager.getKey('user:1')).toEqual(created)
 
     const row = await keyStore.get('user:1')
-    expect(row?.masterKeyVersion).toBe(1)
+    expect(row?.masterKeyId).toBe(masterKeyId(masterKey))
     expect(row?.wrapped).not.toContain(created.toString('base64'))
   })
 
   it('reads a key another instance created', async () => {
     const keyStore = memoryKeyStore()
-    const a = createKeyManager({ masterKey, keyStore })
-    const b = createKeyManager({ masterKey, keyStore })
+    const a = createKeyManager({ masterKeys: [masterKey], keyStore })
+    const b = createKeyManager({ masterKeys: [masterKey], keyStore })
 
     const created = await a.getOrCreateKey('user:1')
     expect(await b.getKey('user:1')).toEqual(created)
@@ -53,7 +56,7 @@ describe('createKeyManager', () => {
 
   it('serves cached keys without hitting the store', async () => {
     const keyStore = memoryKeyStore()
-    const manager = createKeyManager({ masterKey, keyStore })
+    const manager = createKeyManager({ masterKeys: [masterKey], keyStore })
     await manager.getOrCreateKey('user:1')
 
     const get = spyOn(keyStore, 'get')
@@ -65,7 +68,7 @@ describe('createKeyManager', () => {
   it('ends parallel getOrCreateKey calls with the same key', async () => {
     const keyStore = memoryKeyStore()
     const managers = Array.from({ length: 3 }, () =>
-      createKeyManager({ masterKey, keyStore }),
+      createKeyManager({ masterKeys: [masterKey], keyStore }),
     )
 
     const keys = await Promise.all(
@@ -85,7 +88,7 @@ describe('createKeyManager', () => {
 
   it('destroy removes the key from the store and the local cache', async () => {
     const keyStore = memoryKeyStore()
-    const manager = createKeyManager({ masterKey, keyStore })
+    const manager = createKeyManager({ masterKeys: [masterKey], keyStore })
     await manager.getOrCreateKey('user:1')
     await manager.getOrCreateKey('user:2')
 
@@ -97,7 +100,10 @@ describe('createKeyManager', () => {
   })
 
   it('destroy creates a new key on next use', async () => {
-    const manager = createKeyManager({ masterKey, keyStore: memoryKeyStore() })
+    const manager = createKeyManager({
+      masterKeys: [masterKey],
+      keyStore: memoryKeyStore(),
+    })
     const before = await manager.getOrCreateKey('user:1')
     await manager.destroy('user:1')
 
@@ -107,8 +113,16 @@ describe('createKeyManager', () => {
   it('a bus message evicts the cache of another instance', async () => {
     const keyStore = memoryKeyStore()
     const bus = memoryBus()
-    const a = createKeyManager({ masterKey, keyStore, invalidation: bus })
-    const b = createKeyManager({ masterKey, keyStore, invalidation: bus })
+    const a = createKeyManager({
+      masterKeys: [masterKey],
+      keyStore,
+      invalidation: bus,
+    })
+    const b = createKeyManager({
+      masterKeys: [masterKey],
+      keyStore,
+      invalidation: bus,
+    })
 
     await a.getOrCreateKey('user:1')
     expect(await b.getKey('user:1')).not.toBeNull()
@@ -120,8 +134,8 @@ describe('createKeyManager', () => {
 
   it('without a bus, other instances keep their cached key', async () => {
     const keyStore = memoryKeyStore()
-    const a = createKeyManager({ masterKey, keyStore })
-    const b = createKeyManager({ masterKey, keyStore })
+    const a = createKeyManager({ masterKeys: [masterKey], keyStore })
+    const b = createKeyManager({ masterKeys: [masterKey], keyStore })
 
     await a.getOrCreateKey('user:1')
     await b.getKey('user:1')
@@ -143,11 +157,15 @@ describe('createKeyManager', () => {
       },
     }
     const writer = createKeyManager({
-      masterKey,
+      masterKeys: [masterKey],
       keyStore: inner,
       invalidation: bus,
     })
-    const reader = createKeyManager({ masterKey, keyStore, invalidation: bus })
+    const reader = createKeyManager({
+      masterKeys: [masterKey],
+      keyStore,
+      invalidation: bus,
+    })
     await writer.getOrCreateKey('user:1')
 
     // reader reads the row, then the key is destroyed before the read returns
@@ -175,7 +193,7 @@ describe('createKeyManager', () => {
       },
     }
     const manager = createKeyManager({
-      masterKey,
+      masterKeys: [masterKey],
       keyStore: memoryKeyStore(),
       invalidation: bus,
     })
@@ -186,9 +204,173 @@ describe('createKeyManager', () => {
 
   it('rejects keys wrapped with a different master key', async () => {
     const keyStore = memoryKeyStore()
-    await createKeyManager({ masterKey, keyStore }).getOrCreateKey('user:1')
-    const other = createKeyManager({ masterKey: generateDataKey(), keyStore })
+    await createKeyManager({
+      masterKeys: [masterKey],
+      keyStore,
+    }).getOrCreateKey('user:1')
+    const other = createKeyManager({
+      masterKeys: [generateDataKey()],
+      keyStore,
+    })
 
     await expect(other.getKey('user:1')).rejects.toThrow()
+  })
+})
+
+describe('master key rotation', () => {
+  const HOUR = 60 * 60 * 1000
+  const oldKey = generateDataKey()
+  const newKey = generateDataKey()
+
+  function clock(start = new Date('2026-01-01T00:00:00.000Z')) {
+    let time = start.getTime()
+    return {
+      now: () => new Date(time),
+      advance: (ms: number) => void (time += ms),
+    }
+  }
+
+  function manager(
+    keyStore: KeyStore,
+    masterKeys: Buffer[],
+    now: () => Date,
+    gracePeriod = 24 * HOUR,
+  ) {
+    return createKeyManager({
+      masterKeys,
+      keyStore,
+      now,
+      gracePeriod,
+      rewrapInterval: false,
+    })
+  }
+
+  it('keeps wrapping with the previous master key during the grace period', async () => {
+    const keyStore = memoryKeyStore()
+    const time = clock()
+    const rotated = manager(keyStore, [oldKey, newKey], time.now)
+
+    await rotated.getOrCreateKey('user:1')
+    time.advance(24 * HOUR - 1)
+    await rotated.getOrCreateKey('user:2')
+
+    expect((await keyStore.get('user:1'))?.masterKeyId).toBe(
+      masterKeyId(oldKey),
+    )
+    expect((await keyStore.get('user:2'))?.masterKeyId).toBe(
+      masterKeyId(oldKey),
+    )
+    expect(await rotated.rewrap()).toBe(0)
+  })
+
+  it('lets instances that only know the old master key run alongside', async () => {
+    const keyStore = memoryKeyStore()
+    const time = clock()
+    const oldInstance = manager(keyStore, [oldKey], time.now)
+    const newInstance = manager(keyStore, [oldKey, newKey], time.now)
+
+    const created = await newInstance.getOrCreateKey('user:1')
+
+    expect(await oldInstance.getKey('user:1')).toEqual(created)
+  })
+
+  it('switches to the new master key and rewraps after the grace period', async () => {
+    const keyStore = memoryKeyStore()
+    const time = clock()
+    const before = manager(keyStore, [oldKey], time.now)
+    const dataKeys = [
+      await before.getOrCreateKey('user:1'),
+      await before.getOrCreateKey('user:2'),
+    ]
+
+    const rotated = manager(keyStore, [oldKey, newKey], time.now)
+    await rotated.start()
+    time.advance(24 * HOUR)
+
+    await rotated.getOrCreateKey('user:3')
+    expect((await keyStore.get('user:3'))?.masterKeyId).toBe(
+      masterKeyId(newKey),
+    )
+
+    expect(await rotated.rewrap()).toBe(2)
+    expect(await keyStore.masterKeyIdsInUse()).toEqual([masterKeyId(newKey)])
+    const row = await keyStore.get('user:1')
+    expect(() => unwrapKey(oldKey, row!.wrapped, 'user:1')).toThrow()
+
+    // data keys stay the same; the old master key can now be removed
+    const after = manager(keyStore, [newKey], time.now)
+    expect(await after.getKey('user:1')).toEqual(dataKeys[0]!)
+    expect(await after.getKey('user:2')).toEqual(dataKeys[1]!)
+  })
+
+  it('measures the grace period from when any instance first saw the key', async () => {
+    const keyStore = memoryKeyStore()
+    const time = clock()
+    await manager(keyStore, [oldKey, newKey], time.now).start()
+    time.advance(24 * HOUR)
+
+    // started a day later, but the key was registered a day ago
+    const late = manager(keyStore, [oldKey, newKey], time.now)
+    await late.getOrCreateKey('user:1')
+
+    expect((await keyStore.get('user:1'))?.masterKeyId).toBe(
+      masterKeyId(newKey),
+    )
+  })
+
+  it('accepts a custom grace period', async () => {
+    const keyStore = memoryKeyStore()
+    const time = clock()
+    const rotated = manager(keyStore, [oldKey, newKey], time.now, 0)
+
+    await rotated.getOrCreateKey('user:1')
+
+    expect((await keyStore.get('user:1'))?.masterKeyId).toBe(
+      masterKeyId(newKey),
+    )
+  })
+
+  it('needs no grace period for the only master key', async () => {
+    const keyStore = memoryKeyStore()
+    const time = clock()
+    await manager(keyStore, [newKey], time.now).getOrCreateKey('user:1')
+
+    expect((await keyStore.get('user:1'))?.masterKeyId).toBe(
+      masterKeyId(newKey),
+    )
+  })
+
+  it('refuses to start while keys use a master key that is not configured', async () => {
+    const keyStore = memoryKeyStore()
+    const time = clock()
+    await manager(keyStore, [oldKey], time.now).getOrCreateKey('user:1')
+
+    const removedTooEarly = manager(keyStore, [newKey], time.now)
+
+    await expect(removedTooEarly.start()).rejects.toThrow(
+      new RegExp(`master key\\(s\\) ${masterKeyId(oldKey)}`),
+    )
+    await expect(removedTooEarly.getKey('user:1')).rejects.toThrow(
+      /not in the configured master keys/,
+    )
+  })
+
+  it('rewraps in the background', async () => {
+    const keyStore = memoryKeyStore()
+    await createKeyManager({
+      masterKeys: [oldKey],
+      keyStore,
+      rewrapInterval: false,
+    }).getOrCreateKey('user:1')
+
+    await createKeyManager({
+      masterKeys: [oldKey, newKey],
+      keyStore,
+      gracePeriod: 0,
+      rewrapInterval: 5,
+    }).start()
+    await Bun.sleep(20)
+
+    expect(await keyStore.masterKeyIdsInUse()).toEqual([masterKeyId(newKey)])
   })
 })

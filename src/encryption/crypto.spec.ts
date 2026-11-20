@@ -6,6 +6,8 @@ import {
   generateDataKey,
   isEncryptedValue,
   loadMasterKey,
+  loadMasterKeys,
+  masterKeyId,
   open,
   seal,
   unwrapKey,
@@ -229,5 +231,50 @@ describe('loadMasterKey', () => {
     } finally {
       warn.mockRestore()
     }
+  })
+})
+
+describe('loadMasterKeys', () => {
+  it('parses a comma-separated list, oldest first', () => {
+    const a = generateDataKey()
+    const b = generateDataKey()
+    const keys = loadMasterKeys(
+      ` ${a.toString('base64')} ,${b.toString('base64')}, `,
+    )
+
+    expect(keys.map((key) => key.toString('hex'))).toEqual([
+      a.toString('hex'),
+      b.toString('hex'),
+    ])
+  })
+
+  it('accepts a single key and arrays', () => {
+    const a = generateDataKey()
+    const b = generateDataKey()
+
+    expect(loadMasterKeys(a)).toEqual([a])
+    expect(loadMasterKeys([a, b.toString('base64')])).toEqual([a, b])
+  })
+
+  it('rejects the same key twice', () => {
+    const a = generateDataKey().toString('base64')
+    expect(() => loadMasterKeys(`${a},${a}`)).toThrow(/same key twice/)
+  })
+
+  it('rejects an invalid key in the list', () => {
+    const a = generateDataKey().toString('base64')
+    expect(() => loadMasterKeys(`${a},nope`)).toThrow(/32 bytes/)
+  })
+})
+
+describe('masterKeyId', () => {
+  it('is stable, distinct per key and does not contain the key', () => {
+    const a = generateDataKey()
+    const b = generateDataKey()
+
+    expect(masterKeyId(a)).toBe(masterKeyId(Buffer.from(a)))
+    expect(masterKeyId(a)).not.toBe(masterKeyId(b))
+    expect(masterKeyId(a)).toMatch(/^[0-9a-f]{16}$/)
+    expect(a.toString('hex')).not.toContain(masterKeyId(a))
   })
 })

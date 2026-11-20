@@ -60,7 +60,7 @@ type CustomerAggregate = ReturnType<typeof createCustomerAggregate>
 
 function encryptionOptions(keyStore: KeyStore = memoryKeyStore()) {
   return {
-    masterKey: randomBytes(32),
+    masterKeys: randomBytes(32),
     keyStore,
   } satisfies EncryptionOptions
 }

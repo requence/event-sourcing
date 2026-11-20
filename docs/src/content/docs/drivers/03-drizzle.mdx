@@ -30,6 +30,8 @@ The driver uses a dedicated `event_sourcing` PostgreSQL schema with the followin
 | `aggregate_root_snapshots` | Cached aggregate state for fast rehydration |
 | `projection_snapshots` | Cached projection state for snapshot-based projections |
 | `projection_applied_events` | Counter for snapshot frequency tracking |
+| `encryption_keys` | Wrapped data keys for encrypted fields (see [Encryption keys](#encryption-keys)) |
+| `encryption_master_keys` | When each master key was first seen, for rotation |
 
 The table definitions are exported from `@requence/event-sourcing/drizzle/postgres` for use in Drizzle migrations:
 
@@ -40,8 +42,46 @@ import {
   aggregateRootSnapshots,
   projectionSnapshots,
   projectionAppliedEvents,
-} from '@requence/event-sourcing/drizzle/postgres'
+  encryptionKeys,
+  encryptionMasterKeys,
+} from '@requence/event-sourcing/drizzle## Encryption keys
+
+`drizzleKeyStore` stores the data keys for encrypted fields in the `encryption_keys` table, each wrapped with a master key. Destroying a key deletes its row.
+
+```typescript
+import { drizzleKeyStore } from '@requence/event-sourcing/drizzle/postgres'
+
+const eventStore = createEventStore({
+  database: db,
+  aggregateRoots: [userAggregateRoot],
+  encryption: {
+    masterKeys: process.env.MASTER_KEYS, // comma-separated base64 keys, oldest first
+    keyStore: drizzleKeyStore(db),
+  },
+})
 ```
+
+### Rotating the master key
+
+Append a new key to `MASTER_KEYS` and deploy:
+
+```bash
+MASTER_KEYS=<old>          # before
+MASTER_KEYS=<old>,<new>    # rotate
+```
+
+1. Every instance can unwrap with both keys right away, but keeps wrapping new keys with `<old>` for a grace period (24 hours by default). Instances that only know `<old>` keep working while the rollout runs.
+2. After the grace period, new keys are wrapped with `<new>`, and a background job rewraps the existing keys onto it. Data keys and events stay unchanged.
+3. Optionally, on a later deploy, remove `<old>`. If keys are still wrapped with it, the event store refuses to initialize, so a key cannot be removed too early.
+
+Change the grace period with `masterKeyGracePeriod` (milliseconds). It must be longer than your rollouts. To rotate right away after a leak, set it to `0`; instances that only know `<old>` then fail on new keys until the rollout finishes.
+
+<Aside type="caution">
+  Rolling back to a release that only knows `<old>` after the grace period has passed fails to initialize, because keys are then wrapped with `<new>`.
+</Aside>
+
+till on the old key fail to read keys that aren't cached yet. Plan a short maintenance window.
+</Aside>
 
 ## Configuration
 
