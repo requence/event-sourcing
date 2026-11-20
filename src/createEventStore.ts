@@ -25,7 +25,7 @@ import {
   type ProjectionSnapshotMethods,
   buildProjectionCreator,
 } from './createProjection.ts'
-import { loadMasterKey } from './encryption/crypto.ts'
+import { loadMasterKeys } from './encryption/crypto.ts'
 import {
   type EventDecryptor,
   createEventDecryptor,
@@ -112,8 +112,18 @@ export type OnProgress = {
 }
 
 export type EncryptionOptions = {
-  /** Base64 string or 32-byte buffer, see `loadMasterKey`. */
-  masterKey: string | Buffer | undefined
+  /**
+   * Master keys, oldest first: a comma-separated string of base64 keys, a
+   * 32-byte buffer, or an array of either. To rotate, append a new key; to
+   * retire an old one, remove it once every key has been rewrapped.
+   */
+  masterKeys: string | Buffer | (string | Buffer)[] | undefined
+  /**
+   * Milliseconds a newly added master key waits before it wraps new keys and
+   * existing keys are rewrapped onto it. Must be longer than a rolling deploy.
+   * Defaults to 24 hours.
+   */
+  masterKeyGracePeriod?: number
   keyStore: KeyStore
   /** Tells other instances about destroyed keys. Defaults to a no-op. */
   invalidation?: KeyInvalidationBus
@@ -246,7 +256,8 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
 
   const keyManager: KeyManager | null = params.encryption
     ? createKeyManager({
-        masterKey: loadMasterKey(params.encryption.masterKey),
+        masterKeys: loadMasterKeys(params.encryption.masterKeys),
+        gracePeriod: params.encryption.masterKeyGracePeriod,
         keyStore: params.encryption.keyStore,
         invalidation: params.encryption.invalidation,
       })
@@ -488,6 +499,7 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
 
   const initialize = async () => {
     assertEncryptionConfigured()
+    await keyManager?.start()
     initializing = true
     await Promise.all(
       projections.values().map((projection) => projection.init(true)),
