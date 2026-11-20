@@ -4,6 +4,7 @@ import { z } from 'zod/v4'
 
 import type { AnyAggregateRoot } from '../createAggregateRoot.ts'
 import type { Checkpoint } from '../createCheckpointApi.ts'
+import type { EncryptionOptions } from '../createEventStore.ts'
 import {
   type AggregateRootSnapshot,
   ConcurrencyError,
@@ -42,7 +43,12 @@ export function createUserAggregate() {
 
 export function setupEventStore<const Root extends AnyAggregateRoot>(
   aggregateRoot: Root | Root[],
-  options?: { preloadEvents?: Event[]; autoInit?: boolean; lock?: LockCreator },
+  options?: {
+    preloadEvents?: Event[]
+    autoInit?: boolean
+    lock?: LockCreator
+    encryption?: EncryptionOptions
+  },
 ) {
   const aggregateRoots = Array.isArray(aggregateRoot)
     ? aggregateRoot
@@ -61,6 +67,7 @@ export function setupEventStore<const Root extends AnyAggregateRoot>(
     aggregateRoots,
     lock: options?.lock,
     autoInit: options?.autoInit,
+    encryption: options?.encryption,
     appendEvents({ id, stream }, events, expectedVersion) {
       const lastEvent = pseudoEventStore.findLast(
         (e) => e.streamId === id && e.streamType === stream,

@@ -13,6 +13,7 @@ import {
   isStreamId,
 } from '../index.ts'
 import type {
+  EncryptionOptions,
   EventStore,
   EventStoreParamsWithAggregateRootSnapshots,
   EventsFromRoot,
@@ -42,6 +43,7 @@ interface SurrealEventStoreParams<Root extends AnyAggregateRoot> {
   initSchema?: boolean
   lock?: LockCreator
   postProcessEvent?: EventStoreParamsWithAggregateRootSnapshots<Root>['postProcessEvent']
+  encryption?: EncryptionOptions
   onProjectionReplay?: OnProgress
   onProcessManagerRefresh?: OnProgress
   onEventsAppended?: OnEventsAppended
@@ -575,6 +577,7 @@ export function createEventStore<const Root extends AnyAggregateRoot>({
   database,
   aggregateRoots,
   postProcessEvent,
+  encryption,
   onProjectionReplay,
   onProcessManagerRefresh,
   onEventsAppended,
@@ -595,6 +598,7 @@ export function createEventStore<const Root extends AnyAggregateRoot>({
   return createBaseEventStore({
     aggregateRoots,
     postProcessEvent,
+    encryption,
     onProjectionReplay,
     onProcessManagerRefresh,
     autoInit,

@@ -393,6 +393,8 @@ export type InternalAggregateRootApi = {
     eventType: string,
     version: number,
   ) => readonly EncryptedField[]
+  /** Whether any version of any event declares an encrypted field. */
+  readonly hasEncryptedFields: boolean
   readonly type: string
 }
 
@@ -1052,6 +1054,11 @@ export function createAggregateRoot<Name extends string>(type: Name) {
     },
     getEncryptedFields(eventType, version) {
       return encryptedFields.get(eventType)?.get(version) ?? []
+    },
+    get hasEncryptedFields() {
+      return encryptedFields
+        .values()
+        .some((versions) => versions.values().some((fields) => fields.length))
     },
     $inferEvents: null as never,
     $inferEvent: null as never,
