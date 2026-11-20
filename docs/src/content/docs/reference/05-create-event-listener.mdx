@@ -29,6 +29,8 @@ listener.withEventHandlers({
 })
 ```
 
+[Encrypted fields](/concepts/06-encrypted-fields/) arrive decrypted, typed as `T | null`: they are `null` once their key was destroyed. Skip side effects when a value is `null`.
+
 ### `.withGlobalEventHandler(handler)`
 
 Registers a catch-all handler called for every event.

@@ -49,6 +49,10 @@ projection.withEventHandlers({
 | `replaying` | `boolean` | `true` when the handler is called during a replay operation. |
 | `replayUntil(position, filter?)` | `Promise<void>` | Replays events for the current stream up to the given position. Useful for complex projections that need historical context. |
 
+<Aside type="note">
+  [Encrypted fields](/concepts/06-encrypted-fields/) arrive decrypted, typed as `T | null`: they are `null` once their key was destroyed, also in replays. Read model columns for them must be nullable. When a key is destroyed, the snapshots of projections that handle an encrypted field are deleted; read models are not changed.
+</Aside>
+
 ### `.withGlobalEventHandler(handler)`
 
 Registers a catch-all handler that is called for **every** event, regardless of type. Receives the event and a `ReplayProjection` methods object.

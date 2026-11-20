@@ -41,6 +41,7 @@ export default defineConfig({
 						{ label: 'Projections', slug: 'concepts/03-projections' },
 						{ label: 'Process Managers', slug: 'concepts/04-process-managers' },
 						{ label: 'Event Listeners', slug: 'concepts/05-event-handlers' },
+						{ label: 'Encrypted Fields', slug: 'concepts/06-encrypted-fields' },
 					],
 				},
 				{
@@ -68,6 +69,7 @@ export default defineConfig({
 					label: 'Guides',
 					items: [
 						{ label: 'User Management', slug: 'guides/01-user-management' },
+						{ label: 'Personal Data and Erasure', slug: 'guides/02-personal-data' },
 					],
 				},
 			],

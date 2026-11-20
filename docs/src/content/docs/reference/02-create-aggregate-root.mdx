@@ -80,6 +80,115 @@ Accepts either a plain object or a callback with utilities:
   Use the callback form with the `version` helper when you need to evolve event schemas over time. The library always validates against the latest version when emitting, but can apply older versions when replaying.
 </Aside>
 
+### Encrypted fields
+
+The callback form also provides `encrypted(schema, { keyId })`, which marks a field as [encrypted](/concepts/06-encrypted-fields/). It is exported from the package root as well:
+
+```typescript
+import { createAggregateRoot, encrypted } from '@requence/event-sourcing'
+```
+
+```typescript
+.withEvents(({ z, encrypted }) => ({
+  UserRegistered: z.object({
+    name: encrypted(z.string(), { keyId: ({ streamId }) => `user:${streamId}` }),
+    email: encrypted(z.email(), { keyId: ({ streamId }) => `user:${streamId}` }),
+    plan: z.enum(['free', 'pro']),
+  }),
+}))
+```
+
+The returned schema validates exactly like `schema`; the passed schema itself is not changed, so a shared schema instance stays unencrypted elsewhere. Refinements and descriptions added afterwards keep the marker (`encrypted(z.string(), options).min(1)`).
+
+The event store needs the [`encryption`](/reference/01-create-event-store/#encryption) option as soon as an aggregate root declares an encrypted field.
+
+#### `keyId` resolver
+
+`keyId` returns the key ID whose data key encrypts the field. It receives:
+
+| Property | Type | Description |
+|---|---|---|
+| `streamId` | `string` | The stream the event is appended to. |
+| `streamType` | `string` | The aggregate root type. |
+| `payload` | `Record<string, any>` | The validated plaintext payload of the event. |
+
+```typescript
+customerName: encrypted(z.string(), {
+  keyId: ({ payload }) => `retention:${payload.companyId}:${payload.fiscalYear}`,
+}),
+```
+
+To share options between fields, type them with `EncryptedFieldOptions`:
+
+```typescript
+import type { EncryptedFieldOptions } from '@requence/event-sourcing'
+
+const personalData: EncryptedFieldOptions = {
+  keyId: ({ streamId }) => `user:${streamId}`,
+}
+```
+
+#### Supported positions
+
+`encrypted()` works on any schema, including whole objects, and inside:
+
+- objects (nested at any depth),
+- arrays (each element is encrypted on its own: `z.array(z.object({ street: encrypted(z.string(), options) }))`),
+- `optional`, `nullable`, `default`, `readonly` and similar wrappers, on either side (`encrypted(z.string(), options).optional()` or `encrypted(z.string().optional(), options)`),
+- the output side of a `pipe` or transform.
+
+`null` and `undefined` are never encrypted; an absent optional field stays absent.
+
+Unions, intersections, tuples, records, maps, sets, lazy schemas, object catchalls, the input side of a pipe and encrypted fields inside another encrypted field are **not supported**. `withEvents()` throws when an encrypted field sits in one of these positions, instead of silently storing it in plaintext:
+
+```
+event UserRegistered (version 0): encrypted field at "contact" is inside a union. encrypted() is only supported inside objects, arrays, optional, nullable, default and readonly wrappers.
+```
+
+To encrypt a union, encrypt the field that holds it as a whole: `contact: encrypted(z.union([...]), options)`.
+
+#### Versioned events
+
+Each version of an event declares its own encrypted fields. Events are decrypted with the fields of the version they were stored with:
+
+```typescript
+UserRegistered: [
+  version(1, z.object({ name: encrypted(z.string(), personalData) })),
+  version(2, z.object({
+    name: encrypted(z.string(), personalData),
+    email: encrypted(z.email().nullable(), personalData),
+  })),
+],
+```
+
+Marking an existing field as encrypted does not encrypt events that are already stored: their plaintext values are passed through unchanged and cannot be shredded.
+
+#### Types
+
+An encrypted field `T` has a different type depending on where you read it:
+
+| Where | Type |
+|---|---|
+| Commands: `event('UserRegistered', payload)` | `T` |
+| Aggregate event handlers, snapshots and `loadStream` filters | `EncryptedValue` (plus `null` / `undefined` if the schema allows them) |
+| Projections, process managers, event listeners | `T \| null` |
+
+Aggregate event handlers receive the stored ciphertext, never plaintext, so aggregate state and snapshots hold no confidential data. Store it as an opaque value if you need it in the state, but never base decisions on it:
+
+```typescript
+import type { EncryptedValue } from '@requence/event-sourcing'
+
+createAggregateRoot('profile')
+  .withInitialState({ email: null as EncryptedValue | null })
+  .withEvents(({ z, encrypted }) => ({
+    ProfileCreated: z.object({ email: encrypted(z.email(), personalData) }),
+  }))
+  .withEventHandlers((state) => ({
+    onProfileCreated({ payload }) {
+      state.email = payload.email // EncryptedValue
+    },
+  }))
+
 ### `.withEventHandlers(handler)`
 
 Defines how the aggregate's internal state changes when events are applied. These handlers are called both when events are emitted and when they are replayed during stream loading.
@@ -101,6 +210,8 @@ The callback receives:
 - **`utils`** — An object with `reset()` and `replayUntil(streamVersion)` helpers.
 
 The event handlers themselves receive an event object with: `type`, `payload`, `version`, `streamId`, and `streamType`. Persisted events additionally carry their global log `position`; it is `undefined` while folding events that a command just yielded, because they have not been appended yet.
+
+[Encrypted fields](#encrypted-fields) arrive as an opaque `EncryptedValue`, never as plaintext.
 
 ### `.withCommands(handler)`
 
@@ -184,6 +295,23 @@ const user = userRoot.loadStream('user-123')
 user.rename('Bob')
 await user.settled()
 ```
+
+<Aside type="caution">
+  The stream's lock is acquired as soon as `newStream()` or `loadStream()` is called, and it is only held for commands that are called **synchronously** right after it (in the same tick). If you `await` something between opening the stream and calling the first command, the lock is released before the command runs: the command still executes, but without the lock, so a concurrent writer that holds the lock can fail with a `ConcurrencyError`. The library then logs `aggregate root for <type>:<id> was open too long`.
+
+  Do all asynchronous work (loading data, hashing) **before** opening the stream:
+
+  ```typescript
+  // ✗ the lock is gone by the time rename() runs
+  const user = userRoot.loadStream(id)
+  const name = await normalize(input)
+  user.rename(name)
+
+  // ✓ prepare first, then open the stream and call commands synchronously
+  const name = await normalize(input)
+  await userRoot.loadStream(id).rename(name).settled()
+  ```
+</Aside>
 
 ### Stream Methods
 
