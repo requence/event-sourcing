@@ -61,6 +61,25 @@ describe('ProcessManager', () => {
     expect(called).toBe(true)
   })
 
+  it('catches up when created after the store started initializing', async () => {
+    const usersAggregate = createUserAggregate()
+    const { eventStore } = setupEventStore(usersAggregate)
+
+    await usersAggregate.newStream().create('Ada').settled()
+
+    const processManager = eventStore
+      .createProcessManager('late')
+      .withState({ usersCreated: 0 })
+      .withEventHandlers((state) => ({
+        async onUserCreated() {
+          state.usersCreated += 1
+        },
+      }))
+    await eventStore.isReady()
+
+    expect(await processManager.state()).toEqual({ usersCreated: 1 })
+  })
+
   it('can execute after effect', async () => {
     const usersAggregate = createUserAggregate()
     const { eventStore } = setupEventStore(usersAggregate)

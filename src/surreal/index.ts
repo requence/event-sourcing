@@ -229,6 +229,9 @@ export function createSurrealStorage(params: {
 
       if (select) {
         const selects = Array.isArray(select) ? select : [select]
+        if (selects.length === 0) {
+          return
+        }
         const streamTypes = selects.map((select) => select.stream)
         const streamIds = selects
           .map((select) => (isStreamId(select) ? select.id : null))

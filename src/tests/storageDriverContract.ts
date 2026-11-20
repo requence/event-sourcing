@@ -260,6 +260,18 @@ export function runStorageDriverContract(
         expect(events[0].streamType).toBe('order')
       })
 
+      it('loads nothing for an empty select', async () => {
+        const storage = await makeStorage()
+        await storage.appendEvents(
+          { stream: 'order', id: 'o1' },
+          [inputEvent('created', {})],
+          0,
+        )
+
+        expect(await collect(storage.loadEvents([]))).toEqual([])
+        expect(await collect(storage.loadEvents([], { from: 0 }))).toEqual([])
+      })
+
       it('filters by stream type and id', async () => {
         const storage = await makeStorage()
         await storage.appendEvents(
