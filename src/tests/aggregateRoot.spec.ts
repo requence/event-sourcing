@@ -188,6 +188,98 @@ describe('AggregateRoot', () => {
     expect(pseudoAggregateRootSnapshotStore.size).toBe(1)
   })
 
+  describe('snapshots with non-idempotent handlers', () => {
+    const counter = (every: number) =>
+      createAggregateRoot('counters')
+        .withInitialState({ count: 0 })
+        .withEvents(({ z }) => ({ Incremented: z.object({}) }))
+        .withEventHandlers((state) => ({
+          onIncremented() {
+            state.count += 1
+          },
+        }))
+        .withSnapshots((state, generate, { z }) =>
+          generate
+            .every(every)
+            .schema(z.object({ count: z.int() }))
+            .capture(() => ({ ...state }))
+            .apply((snapshot) => {
+              state.count = snapshot.state.count
+            }),
+        )
+        .withCommands((_state, event) => ({
+          inc(times = 1) {
+            return Array.from({ length: times }, () => event('Incremented', {}))
+          },
+        }))
+
+    it('loads the same state from a single-event snapshot as from events', async () => {
+      const root = counter(1)
+      const { pseudoAggregateRootSnapshotStore } = setupEventStore(root)
+
+      await root.newStream('a').inc().settled()
+      await root.loadStream('a').inc().settled()
+
+      const snapshot = pseudoAggregateRootSnapshotStore.get('a')!
+      expect(snapshot.state).toEqual({ count: 2 })
+      expect(snapshot.streamVersion).toBe(2)
+      expect(await root.loadStream('a').state()).toEqual({ count: 2 })
+    })
+
+    it('stores the stream version after a multi-event batch', async () => {
+      const root = counter(1)
+      const { pseudoAggregateRootSnapshotStore } = setupEventStore(root)
+
+      await root.newStream('b').inc().inc().settled()
+
+      const snapshot = pseudoAggregateRootSnapshotStore.get('b')!
+      expect(snapshot.state).toEqual({ count: 2 })
+      expect(snapshot.streamVersion).toBe(2)
+      expect(await root.loadStream('b').state()).toEqual({ count: 2 })
+
+      await root.loadStream('b').inc().settled()
+      expect(await root.loadStream('b').state()).toEqual({ count: 3 })
+    })
+
+    it('snapshots the end of a batch that crosses an every(n) boundary', async () => {
+      const root = counter(3)
+      const { pseudoAggregateRootSnapshotStore } = setupEventStore(root)
+
+      // 2 events: no boundary reached
+      await root.newStream('c').inc(2).settled()
+      expect(pseudoAggregateRootSnapshotStore.get('c')).toBeUndefined()
+
+      // events 3 to 5 cross the boundary at 3; the snapshot covers all of them
+      await root.loadStream('c').inc(3).settled()
+      const snapshot = pseudoAggregateRootSnapshotStore.get('c')!
+      expect(snapshot.state).toEqual({ count: 5 })
+      expect(snapshot.streamVersion).toBe(5)
+      expect(await root.loadStream('c').state()).toEqual({ count: 5 })
+
+      await root.loadStream('c').inc(2).settled()
+      expect(await root.loadStream('c').state()).toEqual({ count: 7 })
+    })
+
+    it('ignores snapshots written without the format marker', async () => {
+      const root = counter(1)
+      const { pseudoAggregateRootSnapshotStore } = setupEventStore(root)
+
+      await root.newStream('d').inc().inc().settled()
+      const snapshot = pseudoAggregateRootSnapshotStore.get('d')!
+      // what a snapshot written before the fix could look like
+      pseudoAggregateRootSnapshotStore.set('d', {
+        ...snapshot,
+        state: { count: 3 },
+        streamVersion: 0,
+        metadata: undefined,
+      })
+
+      expect(await root.loadStream('d').state()).toEqual({ count: 2 })
+      await root.loadStream('d').inc().settled()
+      expect(await root.loadStream('d').state()).toEqual({ count: 3 })
+    })
+  })
+
   it('can yield multiple events', async () => {
     const usersAggregate = createAggregateRoot('users')
       .withInitialState<{ name?: string; age?: number }>({})

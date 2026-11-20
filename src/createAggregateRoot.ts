@@ -432,6 +432,13 @@ const snapshotSchema = z.object({
 
 export type Snapshot = z.output<typeof snapshotSchema>
 
+/**
+ * Stored in `metadata.format` of every aggregate root snapshot. Snapshots
+ * without it were written before the fix for double-applied events and wrong
+ * stream versions and are not trusted on load.
+ */
+const SNAPSHOT_FORMAT = 1
+
 export type AggregateRootSnapshotMethods = {
   get: (select: {
     stream: string
@@ -503,9 +510,15 @@ export function createAggregateRoot<Name extends string>(type: Name) {
           )
         }
 
-        snapshotApi.internalApply(result.data)
-        position = snapshot.lastEventPosition
-        version = snapshot.streamVersion
+        // Snapshots written before SNAPSHOT_FORMAT existed may hold state with
+        // events folded twice and a stale stream version, so they are ignored
+        // and the stream is replayed from its first event instead.
+        if (result.data.metadata?.format === SNAPSHOT_FORMAT) {
+          await snapshotApi.internalApply(result.data)
+          // the snapshot already contains its last event, so load after it
+          position = result.data.lastEventPosition + 1
+          version = result.data.streamVersion
+        }
       }
     }
 
@@ -593,21 +606,27 @@ export function createAggregateRoot<Name extends string>(type: Name) {
 
       warnReleaseLock()
 
-      for (const persistedEvent of persistedEvents) {
+      // The whole batch is already folded into the state, so a snapshot can
+      // only describe the state after its last event. One snapshot is taken
+      // when the batch reaches an `every(n)` boundary anywhere inside it.
+      const lastEvent = persistedEvents.at(-1)
+      if (lastEvent) {
         const snapshot = await snapshotApi?.internalCapture(
-          persistedEvent,
-          persistedEvent.streamVersion,
+          lastEvent,
+          lastEvent.streamVersion,
+          version,
         )
 
         if (snapshot) {
           await snapshots?.put({
             state: snapshot.state,
-            lastEventPosition: persistedEvent.position,
+            lastEventPosition: lastEvent.position,
             streamId,
-            streamVersion: version,
+            streamVersion: lastEvent.streamVersion,
             streamType: type,
             schemaVersion: snapshot.version,
             createdAt: new Date(),
+            metadata: { format: SNAPSHOT_FORMAT },
           })
         }
       }
