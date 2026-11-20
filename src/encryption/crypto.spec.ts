@@ -87,7 +87,7 @@ describe('encryptValue / decryptValue', () => {
   ])('round trips a %s', (_, value) => {
     const encrypted = encryptValue(key, 'user:1', value)
     expect(isEncryptedValue(encrypted)).toBe(true)
-    expect(encrypted.subject).toBe('user:1')
+    expect(encrypted.keyId).toBe('user:1')
     expect(decryptValue(key, encrypted)).toEqual(value)
   })
 
@@ -109,16 +109,14 @@ describe('encryptValue / decryptValue', () => {
     expect(decrypted).toEqual(new Money(5, 'EUR'))
   })
 
-  it('fails when the ciphertext is copied to another subject', () => {
+  it('fails when the ciphertext is copied to another key ID', () => {
     const encrypted = encryptValue(key, 'user:1', 'Jane Doe')
-    expect(() =>
-      decryptValue(key, { ...encrypted, subject: 'user:2' }),
-    ).toThrow()
+    expect(() => decryptValue(key, { ...encrypted, keyId: 'user:2' })).toThrow()
   })
 })
 
 describe('isEncryptedValue', () => {
-  const valid = { $enc: 1, subject: 'user:1', iv: 'aXY=', data: 'ZGF0YQ==' }
+  const valid = { $enc: 1, keyId: 'user:1', iv: 'aXY=', data: 'ZGF0YQ==' }
 
   it('matches a well-formed value', () => {
     expect(isEncryptedValue(valid)).toBe(true)
@@ -132,10 +130,10 @@ describe('isEncryptedValue', () => {
     ['an empty object', {}],
     ['$enc other than 1', { ...valid, $enc: 2 }],
     ['$enc as string', { ...valid, $enc: '1' }],
-    ['$enc missing', { subject: 'user:1', iv: 'aXY=', data: 'ZGF0YQ==' }],
-    ['subject missing', { $enc: 1, iv: 'aXY=', data: 'ZGF0YQ==' }],
-    ['iv missing', { $enc: 1, subject: 'user:1', data: 'ZGF0YQ==' }],
-    ['data missing', { $enc: 1, subject: 'user:1', iv: 'aXY=' }],
+    ['$enc missing', { keyId: 'user:1', iv: 'aXY=', data: 'ZGF0YQ==' }],
+    ['keyId missing', { $enc: 1, iv: 'aXY=', data: 'ZGF0YQ==' }],
+    ['iv missing', { $enc: 1, keyId: 'user:1', data: 'ZGF0YQ==' }],
+    ['data missing', { $enc: 1, keyId: 'user:1', iv: 'aXY=' }],
     ['a non-string field', { ...valid, data: 123 }],
     ['an extra field', { ...valid, name: 'Jane' }],
   ])('rejects %s', (_, value) => {
@@ -163,12 +161,12 @@ describe('wrapKey / unwrapKey', () => {
     expect(() => unwrapKey(generateDataKey(), wrapped, 'user:1')).toThrow()
   })
 
-  it('fails for another subject', () => {
+  it('fails for another key ID', () => {
     const wrapped = wrapKey(masterKey, dataKey, 'user:1')
     expect(() => unwrapKey(masterKey, wrapped, 'user:2')).toThrow()
   })
 
-  it('uses a different aad than values of the same subject', () => {
+  it('uses a different aad than values of the same key ID', () => {
     const wrapped = wrapKey(masterKey, dataKey, 'user:1')
     const [iv, data] = wrapped.split('.')
     expect(() => open(masterKey, iv!, data!, 'user:1')).toThrow()

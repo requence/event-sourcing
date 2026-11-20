@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 
-import type { KeyStore, WrappedKey } from '../personalData/keyStore.ts'
+import type { KeyStore, WrappedKey } from '../encryption/keyStore.ts'
 import type { MaybePromise } from '../utilityTypes.ts'
 
 function wrappedKey(wrapped: string, masterKeyVersion = 1): WrappedKey {
@@ -16,7 +16,7 @@ export function runKeyStoreContract(
   makeKeyStore: () => MaybePromise<KeyStore>,
 ) {
   describe(`key store contract: ${name}`, () => {
-    it('returns null for an unknown subject', async () => {
+    it('returns null for an unknown key ID', async () => {
       const store = await makeKeyStore()
       expect(await store.get('user:unknown')).toBeNull()
     })
@@ -29,7 +29,7 @@ export function runKeyStoreContract(
       expect(await store.get('user:1')).toEqual(wrappedKey('a', 3))
     })
 
-    it('keeps subjects apart', async () => {
+    it('keeps key IDs apart', async () => {
       const store = await makeKeyStore()
       await store.putIfAbsent('user:1', wrappedKey('a'))
       await store.putIfAbsent('user:2', wrappedKey('b'))

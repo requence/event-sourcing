@@ -50,4 +50,4 @@ export type {
   KeyStore,
   WrappedKey,
   KeyInvalidationBus,
-} from './personalData/keyStore.ts'
+} from './encryption/keyStore.ts'
