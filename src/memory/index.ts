@@ -29,6 +29,7 @@ import type {
 } from '../utilityTypes.js'
 
 export { createAggregateRoot } from '../index.ts'
+export { memoryKeyStore } from './keyStore.ts'
 
 export type OnEventsAppended = (events: BaseOutputEvent[]) => MaybePromise<void>
 

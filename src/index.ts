@@ -46,3 +46,8 @@ export function isStreamEvents(
   return 'events' in stream && Array.isArray(stream.events)
 }
 export type { WrappedEvent } from './wrappedEventBuilder.ts'
+export type {
+  KeyStore,
+  WrappedKey,
+  KeyInvalidationBus,
+} from './personalData/keyStore.ts'
