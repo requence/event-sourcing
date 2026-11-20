@@ -1,5 +1,7 @@
 import type z from 'zod/v4'
 
+import type { Decrypted } from './encryption/schema.ts'
+
 export type Prettify<T> = {
   [K in keyof T]: T[K]
 } & {}
@@ -35,7 +37,7 @@ type LatestEvent<
   LatestVersion = Max<Event['version']>,
   Schema = Event extends { version: LatestVersion } ? Event['schema'] : never,
 > = LatestVersion extends number
-  ? BaseOutputEvent<Event['type'], LatestVersion, z.output<Schema>>
+  ? BaseOutputEvent<Event['type'], LatestVersion, Decrypted<z.output<Schema>>>
   : never
 
 export type AllEvents<Event extends EventTemplate> = {
@@ -67,7 +69,7 @@ export type OutputEvent<Event extends EventTemplate> = Prettify<
     [K in Event as K['version']]: BaseOutputEvent<
       K['type'],
       K['version'],
-      z.output<K['schema']>
+      Decrypted<z.output<K['schema']>>
     >
   }[Event['version']]
 >
