@@ -44,7 +44,10 @@ import {
   projectionAppliedEvents,
   encryptionKeys,
   encryptionMasterKeys,
-} from '@requence/event-sourcing/drizzle## Encryption keys
+} from '@requence/event-sourcing/drizzle/postgres'
+```
+
+## Encryption keys
 
 `drizzleKeyStore` stores the data keys for encrypted fields in the `encryption_keys` table, each wrapped with a master key. Destroying a key deletes its row.
 
@@ -108,9 +111,6 @@ Redis pub/sub does not store messages: an instance that is disconnected while a 
 
 - Cached keys expire after `keyCacheTtl` milliseconds (5 minutes by default), so a missed message keeps a destroyed key usable for at most that long. Set it to `false` to keep keys until they are evicted.
 - Snapshots are not covered by the TTL. Snapshots of a projection that is only registered on the instance that missed the message stay in place and may hold the destroyed plaintext. Call `destroyKey()` again on an instance that registers that projection, or delete its snapshots, if that instance was disconnected.
-
-till on the old key fail to read keys that aren't cached yet. Plan a short maintenance window.
-</Aside>
 
 ## Configuration
 
