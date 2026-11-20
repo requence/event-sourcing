@@ -20,6 +20,7 @@ import type {
   LoadEvents,
   OnProgress,
 } from '../createEventStore.ts'
+import type { KeyStore, WrappedKey } from '../encryption/keyStore.ts'
 import type { LockCreator } from '../lock.ts'
 import { superjson } from '../superjson.ts'
 import { TABLES, initSchema as runInitSchema } from './schema.ts'
@@ -139,6 +140,30 @@ function conflictBackoff(attempt: number) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+// Statement failures come back as per-statement error responses, but
+// transaction conflicts reject the query promise itself — normalize both
+// into the errors array so the retry loops handle them uniformly.
+async function queryWithResponses(
+  database: Surreal,
+  query: string,
+  bindings: Record<string, unknown>,
+): Promise<{ responses: QueryResponse[]; errors: ServerErrorLike[] }> {
+  try {
+    const responses = (await database
+      .query(query, bindings)
+      .responses()) as QueryResponse[]
+    const errors = responses
+      .filter((response) => !response.success)
+      .map((response) => (response as { error: ServerErrorLike }).error)
+    return { responses, errors }
+  } catch (error) {
+    if (isTransactionConflict(error)) {
+      return { responses: [], errors: [error] }
+    }
+    throw error
+  }
+}
+
 // The head version is computed with array::max instead of
 // ORDER BY ... DESC LIMIT 1: inside a transaction the index scan serves that
 // query in ascending order with the limit pushed down, returning the lowest
@@ -193,28 +218,8 @@ export function createSurrealStorage(params: {
     return schemaReady
   }
 
-  // Statement failures come back as per-statement error responses, but
-  // transaction conflicts reject the query promise itself — normalize both
-  // into the errors array so the retry loops handle them uniformly.
-  async function runWithResponses(
-    query: string,
-    bindings: Record<string, unknown>,
-  ): Promise<{ responses: QueryResponse[]; errors: ServerErrorLike[] }> {
-    try {
-      const responses = (await db()
-        .query(query, bindings)
-        .responses()) as QueryResponse[]
-      const errors = responses
-        .filter((response) => !response.success)
-        .map((response) => (response as { error: ServerErrorLike }).error)
-      return { responses, errors }
-    } catch (error) {
-      if (isTransactionConflict(error)) {
-        return { responses: [], errors: [error] }
-      }
-      throw error
-    }
-  }
+  const runWithResponses = (query: string, bindings: Record<string, unknown>) =>
+    queryWithResponses(db(), query, bindings)
 
   return {
     async *loadEvents(select, range) {
@@ -569,6 +574,166 @@ export function createSurrealStorage(params: {
           )
           .collect()
       },
+    },
+  }
+}
+
+// Compare-and-swap per key: a key is only rewrapped while it is still wrapped
+// with the master key it was read with.
+const REWRAP_QUERY = `
+BEGIN;
+FOR $update IN $updates {
+  LET $rid = $update.rid;
+  UPDATE $rid SET wrappedKey = $update.wrappedKey, masterKeyId = $update.masterKeyId WHERE masterKeyId = $update.from RETURN NONE;
+};
+COMMIT;
+`
+
+/**
+ * A `KeyStore` backed by the `encryption_keys` and `encryption_master_keys`
+ * tables. Like the event store, it creates the schema before the first
+ * operation unless `initSchema` is false.
+ */
+export function surrealKeyStore(
+  database: Surreal | (() => Surreal),
+  options: { initSchema?: boolean } = {},
+): KeyStore {
+  const db = () => (typeof database === 'function' ? database() : database)
+
+  let schemaReady: Promise<void> | undefined
+  const ready = () => {
+    if (options.initSchema === false) {
+      return Promise.resolve()
+    }
+    schemaReady ??= runInitSchema(db())
+    return schemaReady
+  }
+
+  const keyRecord = (keyId: string) =>
+    new RecordId(TABLES.encryptionKeys, keyId)
+
+  // Runs a query, retrying transaction conflicts, and returns the statement
+  // results. Errors matching `ignore` are expected and dropped.
+  async function run(
+    query: string,
+    bindings: Record<string, unknown>,
+    ignore: (error: unknown) => boolean = () => false,
+  ): Promise<unknown[]> {
+    await ready()
+    for (let attempt = 0; ; attempt++) {
+      const { responses, errors } = await queryWithResponses(
+        db(),
+        query,
+        bindings,
+      )
+      const failures = errors.filter((error) => !ignore(error))
+      if (failures.length === 0) {
+        return responses.map((response) =>
+          response.success ? response.result : undefined,
+        )
+      }
+      if (failures.some(isTransactionConflict) && attempt < CONFLICT_RETRIES) {
+        await conflictBackoff(attempt)
+        continue
+      }
+      throw primaryError(failures)
+    }
+  }
+
+  function toWrappedKey(row: unknown): WrappedKey | null {
+    if (!row) {
+      return null
+    }
+    const { wrappedKey, masterKeyId } = row as {
+      wrappedKey: string
+      masterKeyId: string
+    }
+    return { wrapped: wrappedKey, masterKeyId }
+  }
+
+  async function get(keyId: string) {
+    const [row] = await run(`SELECT wrappedKey, masterKeyId FROM ONLY $rid;`, {
+      rid: keyRecord(keyId),
+    })
+    return toWrappedKey(row)
+  }
+
+  return {
+    get,
+
+    async putIfAbsent(keyId, key) {
+      // CREATE fails with AlreadyExists for the losing writers, who then read
+      // the winner's row. A concurrent destroy can remove the row between
+      // the two statements; create again in that case.
+      while (true) {
+        const [, row] = await run(
+          `CREATE $rid CONTENT $content RETURN NONE;
+           SELECT wrappedKey, masterKeyId FROM ONLY $rid;`,
+          {
+            rid: keyRecord(keyId),
+            content: {
+              keyId,
+              wrappedKey: key.wrapped,
+              masterKeyId: key.masterKeyId,
+            },
+          },
+          isAlreadyExistsError,
+        )
+        const stored = toWrappedKey(row)
+        if (stored) {
+          return stored
+        }
+      }
+    },
+
+    async destroy(keyId) {
+      await run(`DELETE $rid;`, { rid: keyRecord(keyId) })
+    },
+
+    async registerMasterKey(masterKeyId, seenAt) {
+      const [, firstSeenAt] = await run(
+        `CREATE $rid CONTENT { firstSeenAt: $seenAt } RETURN NONE;
+         SELECT VALUE firstSeenAt FROM ONLY $rid;`,
+        {
+          rid: new RecordId(TABLES.encryptionMasterKeys, masterKeyId),
+          seenAt,
+        },
+        isAlreadyExistsError,
+      )
+      return toDate(firstSeenAt)
+    },
+
+    async masterKeyIdsInUse() {
+      const [rows] = (await run(
+        `SELECT masterKeyId FROM ${TABLES.encryptionKeys} GROUP BY masterKeyId;`,
+        {},
+      )) as [{ masterKeyId: string }[]]
+      return rows.map((row) => row.masterKeyId)
+    },
+
+    async rewrap(from, limit, rewrap) {
+      // SurrealDB has no SKIP LOCKED: instances rewrapping at the same time
+      // may read the same keys, and the compare-and-swap lets one of them win.
+      const [rows] = (await run(
+        `SELECT keyId, wrappedKey, masterKeyId FROM ${TABLES.encryptionKeys} WHERE masterKeyId IN $from LIMIT $limit;`,
+        { from, limit },
+      )) as [{ keyId: string; wrappedKey: string; masterKeyId: string }[]]
+
+      // Rewrap everything before writing, so a throwing rewrap changes nothing.
+      const updates = rows.map((row) => {
+        const next = rewrap(row.keyId, toWrappedKey(row)!)
+        return {
+          rid: keyRecord(row.keyId),
+          from: row.masterKeyId,
+          wrappedKey: next.wrapped,
+          masterKeyId: next.masterKeyId,
+        }
+      })
+
+      if (updates.length > 0) {
+        await run(REWRAP_QUERY, { updates })
+      }
+      return rows.length
     },
   }
 }

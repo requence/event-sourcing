@@ -33,6 +33,8 @@ The driver uses `SCHEMAFULL` tables mirroring the PostgreSQL layout:
 | `aggregate_root_snapshots` | Cached aggregate state for fast rehydration |
 | `projection_snapshots` | Cached projection state for snapshot-based projections |
 | `projection_applied_events` | Counter for snapshot frequency tracking |
+| `encryption_keys` | Wrapped data keys for encrypted fields (see [Encryption keys](#encryption-keys)) |
+| `encryption_master_keys` | When each master key was first seen, for rotation |
 
 By default the driver creates the schema itself: idempotent `DEFINE ... IF NOT EXISTS` statements run lazily before the first operation. Pass `initSchema: false` to opt out and manage the schema yourself — the DDL is exported for that purpose:
 
@@ -41,6 +43,27 @@ import { initSchema, SCHEMA_STATEMENTS } from '@requence/event-sourcing/surreal'
 
 await initSchema(db) // or run SCHEMA_STATEMENTS through your own tooling
 ```
+
+## Encryption keys
+
+`surrealKeyStore` stores the data keys for encrypted fields in the `encryption_keys` table, each wrapped with a master key. The record ID is the key ID. Destroying a key deletes its record.
+
+```typescript
+import { createEventStore, surrealKeyStore } from '@requence/event-sourcing/surreal'
+
+const eventStore = createEventStore({
+  database: db,
+  aggregateRoots: [userAggregateRoot],
+  encryption: {
+    masterKeys: process.env.MASTER_KEYS, // comma-separated base64 keys, oldest first
+    keyStore: surrealKeyStore(db),
+  },
+})
+```
+
+Like the event store, it creates its tables before the first operation. Pass `surrealKeyStore(db, { initSchema: false })` if you manage the schema yourself.
+
+Master key rotation and destroying keys on multiple instances work as described for the [Drizzle driver](/drivers/03-drizzle/#rotating-the-master-key). SurrealDB has no `SKIP LOCKED`, so instances rewrapping at the same time may rewrap the same keys; each key is only written while it is still wrapped with the master key it was read with, so one write wins.
 
 ## Configuration
 

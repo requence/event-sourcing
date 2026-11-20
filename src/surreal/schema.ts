@@ -7,6 +7,8 @@ export const TABLES = {
   aggregateRootSnapshots: 'aggregate_root_snapshots',
   projectionSnapshots: 'projection_snapshots',
   projectionAppliedEvents: 'projection_applied_events',
+  encryptionKeys: 'encryption_keys',
+  encryptionMasterKeys: 'encryption_master_keys',
 } as const
 
 // Idempotent DDL — safe to run on every boot. All tables are SCHEMAFULL, so
@@ -61,6 +63,18 @@ DEFINE INDEX IF NOT EXISTS projection_snapshots_unique ON ${TABLES.projectionSna
 
 DEFINE TABLE IF NOT EXISTS ${TABLES.projectionAppliedEvents} SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS appliedEvents ON ${TABLES.projectionAppliedEvents} TYPE int;
+
+-- Record ID is the key ID, which makes it unique and lets CREATE insert atomically.
+DEFINE TABLE IF NOT EXISTS ${TABLES.encryptionKeys} SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS keyId ON ${TABLES.encryptionKeys} TYPE string;
+DEFINE FIELD IF NOT EXISTS wrappedKey ON ${TABLES.encryptionKeys} TYPE string;
+DEFINE FIELD IF NOT EXISTS masterKeyId ON ${TABLES.encryptionKeys} TYPE string;
+DEFINE FIELD IF NOT EXISTS createdAt ON ${TABLES.encryptionKeys} TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS encryption_keys_master_key_id ON ${TABLES.encryptionKeys} FIELDS masterKeyId;
+
+-- Record ID is the master key ID.
+DEFINE TABLE IF NOT EXISTS ${TABLES.encryptionMasterKeys} SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS firstSeenAt ON ${TABLES.encryptionMasterKeys} TYPE datetime;
 `
 
 export async function initSchema(database: Surreal): Promise<void> {
