@@ -5,7 +5,7 @@ import type {
   StreamIdEvents,
 } from './utilityTypes.ts'
 
-export { createEventStore } from './createEventStore.ts'
+export { type EncryptionOptions, createEventStore } from './createEventStore.ts'
 export type { BaseOutputEvent as Event } from './utilityTypes.d.ts'
 export {
   type Snapshot as ProjectionSnapshot,

@@ -23,6 +23,14 @@ import {
   type ProjectionSnapshotMethods,
   buildProjectionCreator,
 } from './createProjection.ts'
+import { loadMasterKey } from './encryption/crypto.ts'
+import {
+  type EventDecryptor,
+  createEventDecryptor,
+  encryptEventPayload,
+} from './encryption/eventCrypto.ts'
+import { type KeyManager, createKeyManager } from './encryption/keyManager.ts'
+import type { KeyInvalidationBus, KeyStore } from './encryption/keyStore.ts'
 import lock, { type LockCreator } from './lock.ts'
 import { withRefreshing } from './refresh.ts'
 import createTransaction, { type TransactionOptions } from './transaction.ts'
@@ -84,6 +92,14 @@ export type OnProgress = {
   end?: (projectionName: string) => void
 }
 
+export type EncryptionOptions = {
+  /** Base64 string or 32-byte buffer, see `loadMasterKey`. */
+  masterKey: string | Buffer | undefined
+  keyStore: KeyStore
+  /** Tells other instances about destroyed keys. Defaults to a no-op. */
+  invalidation?: KeyInvalidationBus
+}
+
 interface BaseEventStoreParams<Root extends AnyAggregateRoot> {
   loadEvents: LoadEvents
   appendEvents: AppendEvents
@@ -94,6 +110,8 @@ interface BaseEventStoreParams<Root extends AnyAggregateRoot> {
   onProjectionReplay?: OnProgress
   onProcessManagerRefresh?: OnProgress
   autoInit?: boolean
+  /** Required as soon as an aggregate root declares an encrypted field. */
+  encryption?: EncryptionOptions
 }
 
 export interface EventStoreParamsWithAggregateRootSnapshots<
@@ -142,6 +160,13 @@ export type EventStore<
     handler: T,
     options?: TransactionOptions,
   ): Promise<Awaited<ReturnType<T>>>
+  /**
+   * Destroys the data key of `keyId` (crypto-shredding). Once resolved, every
+   * field encrypted under it reads as `null` in this process.
+   */
+  destroyKey(keyId: string): Promise<void>
+  /** Decrypts a raw event as loaded from storage, e.g. for exports. */
+  decryptEvent(event: BaseOutputEvent): Promise<BaseOutputEvent>
 }
 
 export function createEventStore<const Root extends AnyAggregateRoot>(
@@ -177,9 +202,57 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
     }
   }
 
+  const internalAggregateRoots =
+    params.aggregateRoots as unknown as InternalAggregateRootApi[]
+  const aggregateRootsByType = new Map(
+    internalAggregateRoots.map((aggregateRoot) => [
+      aggregateRoot.type,
+      aggregateRoot,
+    ]),
+  )
+  const getEncryptedFields = (
+    streamType: string,
+    eventType: string,
+    schemaVersion: number,
+  ) =>
+    aggregateRootsByType
+      .get(streamType)
+      ?.getEncryptedFields(eventType, schemaVersion) ?? []
+  const rootsWithEncryptedFields = internalAggregateRoots
+    .filter((aggregateRoot) => aggregateRoot.hasEncryptedFields)
+    .map((aggregateRoot) => aggregateRoot.type)
+
+  const keyManager: KeyManager | null = params.encryption
+    ? createKeyManager({
+        masterKey: loadMasterKey(params.encryption.masterKey),
+        keyStore: params.encryption.keyStore,
+        invalidation: params.encryption.invalidation,
+      })
+    : null
+  // only stores with encrypted fields pay for decryption
+  const decryptor: EventDecryptor | null =
+    keyManager && rootsWithEncryptedFields.length > 0
+      ? createEventDecryptor(keyManager, getEncryptedFields)
+      : null
+
+  // Encrypted fields are never stored as plaintext: without an encryption
+  // config the store refuses to initialize, append or load.
+  const assertEncryptionConfigured = () => {
+    if (rootsWithEncryptedFields.length > 0 && !keyManager) {
+      throw new Error(
+        `Aggregate roots ${rootsWithEncryptedFields.map((type) => `"${type}"`).join(', ')} declare encrypted fields, but the event store has no encryption configured. Pass the encryption option to createEventStore.`,
+      )
+    }
+  }
+
   let exclusiveEmitEventsChain: Promise<any> = Promise.resolve()
-  const emitEvents: EmitEvents = async (events) => {
+  const emitEvents: EmitEvents = async (rawEvents) => {
     const result = exclusiveEmitEventsChain.then(async () => {
+      // decrypted inside the chain so a destroyKey() that resolved before
+      // delivery is honoured
+      const events = decryptor
+        ? await decryptor.decryptEvents(rawEvents)
+        : rawEvents
       await Promise.all(processManagers.values().map((pm) => pm.beginSession()))
 
       try {
@@ -221,7 +294,9 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
 
   const loadEvents: LoadEvents = (select, range) => {
     assertInitializing()
-    return params.loadEvents(select, range)
+    assertEncryptionConfigured()
+    const events = params.loadEvents(select, range)
+    return decryptor ? decryptor.decryptStream(events) : events
   }
 
   let exclusiveAppendEventsChain: Promise<any> = initialized
@@ -231,6 +306,7 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
     expectedVersion,
   ) => {
     assertInitializing()
+    assertEncryptionConfigured()
     const result = exclusiveAppendEventsChain.then(async () => {
       if (events.length === 0) {
         return []
@@ -253,6 +329,27 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
 
         return event
       })
+
+      // after postProcessEvent: the driver only ever receives ciphertext
+      if (keyManager) {
+        await Promise.all(
+          processedEvents.map(async (event) => {
+            const fields = getEncryptedFields(
+              streamId.stream,
+              event.type,
+              event.schemaVersion,
+            )
+            if (fields.length > 0) {
+              event.payload = await encryptEventPayload(
+                keyManager,
+                fields,
+                { streamId: streamId.id, streamType: streamId.stream },
+                event,
+              )
+            }
+          }),
+        )
+      }
 
       return params.appendEvents(streamId, processedEvents, expectedVersion)
     })
@@ -329,6 +426,7 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
   }
 
   const initialize = async () => {
+    assertEncryptionConfigured()
     initializing = true
     await Promise.all(
       projections.values().map((projection) => projection.init(true)),
@@ -345,7 +443,9 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
       return
     }
 
-    initialize()
+    // a missing encryption config surfaces on init(), isReady() and every
+    // append instead of as an unhandled rejection here
+    initialize().catch(() => {})
   })
 
   const api = {
@@ -392,6 +492,7 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
       return api
     },
     async isReady() {
+      assertEncryptionConfigured()
       await initialized
       await Promise.all([
         ...projections.values().map((projection) => projection.isReady()),
@@ -399,6 +500,7 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
       ])
     },
     async rebuild() {
+      assertEncryptionConfigured()
       allReplaying = true
       initializing = true
       const replayProjections = Array.from(projections.values()).filter(
@@ -473,6 +575,23 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
     },
     async transaction(handler, options) {
       return transaction.run(handler, options)
+    },
+    async destroyKey(keyId) {
+      if (!keyManager) {
+        throw new Error(
+          'Cannot destroy a key because the event store has no encryption configured.',
+        )
+      }
+      // evicts the local cache before resolving
+      await keyManager.destroy(keyId)
+    },
+    async decryptEvent(event) {
+      assertEncryptionConfigured()
+      if (!decryptor) {
+        return event
+      }
+      const [decrypted] = await decryptor.decryptEvents([event])
+      return decrypted!
     },
   } as EventStore<any, Root>
 

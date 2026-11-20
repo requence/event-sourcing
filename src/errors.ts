@@ -39,6 +39,25 @@ export class EventValidationError extends ValidationError {}
 
 export class InfiniteLoopError extends Error {}
 
+/**
+ * An encrypted field could not be decrypted although its key exists (tampered
+ * ciphertext, mismatching key ID). A destroyed key is not an error: the field
+ * then reads as `null`.
+ */
+export class DecryptionError extends Error {
+  constructor(
+    public readonly keyId: string,
+    public readonly path: string,
+    public readonly event: BaseOutputEvent,
+    options?: ErrorOptions,
+  ) {
+    super(
+      `Failed to decrypt field "${path}" of event ${event.type} at position ${event.position} (${event.streamType}:${event.streamId}) with key ID "${keyId}"`,
+      options,
+    )
+  }
+}
+
 export class CommandError<T extends Error> extends Error {
   constructor(
     public readonly aggregateRootType: string,
