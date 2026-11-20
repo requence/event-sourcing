@@ -387,7 +387,13 @@ The snapshot builder (available via `withSnapshots`) uses a fluent API:
 | `.every(n)` | Capture a snapshot every `n` events applied. |
 | `.schema(zodSchema, version?)` | Register a Zod schema for snapshot validation. The `version` defaults to `0`. |
 | `.apply(fn)` | Define how a loaded snapshot restores state. Receives the snapshot object. |
-| `.capture(fn)` | Define how to serialize the current state into a snapshot. Receives the triggering event. |
+| `.capture(fn)` | Define how to serialize the current state into a snapshot. Receives the last event of the appended batch. |
+
+Snapshots are taken after a batch of events is appended, because by then the state already contains every event of the batch. If the batch reaches a multiple of `n` anywhere inside it, one snapshot is captured for the state after its last event. With `every(3)`, appending events 3 to 5 in one `settled()` stores a single snapshot at stream version 5. Loading a stream applies the snapshot, then only the events after it.
+
+:::note[Snapshots from earlier versions]
+Aggregate root snapshots written before `metadata.format` was introduced could apply the last snapshotted event twice and store a wrong stream version. They are ignored on load: the stream is replayed from its first event, and the next captured snapshot replaces the old one. You can delete them from your snapshot table to save the space, but you don't have to.
+:::
 
 ## Type Inference Helpers
 

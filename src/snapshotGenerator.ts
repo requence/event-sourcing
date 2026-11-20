@@ -100,6 +100,8 @@ export type InternalSnapshotGenerator = {
   internalCapture: (
     event: BaseOutputEvent,
     applied: number,
+    /** Count before the current batch; defaults to `applied - 1`. */
+    previouslyApplied?: number,
   ) => Promise<null | { state: any; version: number }>
 }
 
@@ -135,8 +137,13 @@ export default function createSnapshotGenerator<Base>(
 
       await applier!(snapshot)
     },
-    async internalCapture(event, applied) {
-      if (!config || applied % config.every !== 0) {
+    async internalCapture(event, applied, previouslyApplied = applied - 1) {
+      // capture when a multiple of `every` lies in (previouslyApplied, applied]
+      if (
+        !config ||
+        Math.floor(applied / config.every) <=
+          Math.floor(previouslyApplied / config.every)
+      ) {
         return null
       }
 
