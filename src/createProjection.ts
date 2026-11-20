@@ -98,6 +98,9 @@ export type InternalProjection = {
     ) => StreamEvents[],
   ) => void
   isReady(): Promise<void>
+  hasSnapshots(): boolean
+  /** The events this projection handles; `null` for a global event handler. */
+  getRelatedStreamEvents(): StreamEvents[] | null
   canReplay(): boolean
   beginReplay(): Promise<void>
   progressReplay(index: number, event: BaseOutputEvent): Promise<void>
@@ -452,6 +455,16 @@ export function buildProjectionCreator(params: {
 
       canReplay() {
         return Boolean(replayConfig)
+      },
+
+      hasSnapshots() {
+        return Boolean(snapshotting)
+      },
+
+      getRelatedStreamEvents() {
+        return globalEventHandler
+          ? null
+          : generateRelatedStreamEvents(handlers as EventHandlers<any>)
       },
 
       async beginReplay() {

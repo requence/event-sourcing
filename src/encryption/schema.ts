@@ -1,5 +1,7 @@
 import { z } from 'zod/v4'
 
+import type { EncryptedValue } from './crypto.ts'
+
 /**
  * Context handed to an encrypted field's `keyId` resolver. `payload` is the
  * validated plaintext payload of the event the field belongs to.
@@ -19,8 +21,9 @@ declare const encryptedMarker: unique symbol
 
 /**
  * Type-level marker for the output of an encrypted schema. It never exists at
- * runtime: consumers see {@link Decrypted} (`T | null`), commands and
- * aggregates see {@link Plain} (`T`).
+ * runtime: consumers see {@link Decrypted} (`T | null`), commands see
+ * {@link Plain} (`T`) and aggregate event handlers see {@link Sealed}
+ * (`EncryptedValue`).
  */
 export type Encrypted<T> = { readonly [encryptedMarker]: T }
 
@@ -276,3 +279,27 @@ export type Decrypted<T> = MapEncrypted<T, null>
 
 /** Payload type with encrypted fields as their plain type `T`. */
 export type Plain<T> = MapEncrypted<T, never>
+
+// null and undefined are never encrypted, they stay as they are
+type SealedValue<U> =
+  | EncryptedValue
+  | (null extends U ? null : never)
+  | (undefined extends U ? undefined : never)
+
+type MapSealed<T> =
+  IsAny<T> extends true
+    ? T
+    : T extends Encrypted<infer U>
+      ? SealedValue<U>
+      : T extends Builtin
+        ? T
+        : T extends object
+          ? { [K in keyof T]: MapSealed<T[K]> }
+          : T
+
+/**
+ * Payload type as seen by aggregate event handlers: encrypted fields stay an
+ * opaque {@link EncryptedValue}, so aggregate state never holds plaintext and
+ * cannot base decisions on it.
+ */
+export type Sealed<T> = MapSealed<T>

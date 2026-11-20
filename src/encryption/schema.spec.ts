@@ -2,6 +2,7 @@ import { describe, expect, expectTypeOf, it } from 'bun:test'
 import { z } from 'zod/v4'
 
 import { createAggregateRoot } from '../createAggregateRoot.ts'
+import type { EncryptedValue } from './crypto.ts'
 import type { InternalAggregateRootApi } from '../createAggregateRoot.ts'
 import { encrypted as rootEncrypted } from '../index.ts'
 import { setupEventStore } from '../tests/setup.ts'
@@ -345,5 +346,37 @@ describe('types', () => {
     expectTypeOf<
       (typeof root)['$inferEvent']['UserRegistered']['payload']['name']
     >().toEqualTypeOf<string | null>()
+  })
+})
+
+describe('Sealed', () => {
+  it('maps encrypted fields to EncryptedValue in aggregate event handlers', () => {
+    createAggregateRoot('users')
+      .withInitialState({ name: null as EncryptedValue | null })
+      .withEvents(({ z, encrypted }) => ({
+        UserRegistered: z.object({
+          name: encrypted(z.string(), userKey),
+          email: encrypted(z.email().nullable(), userKey),
+          nickname: encrypted(z.string(), userKey).optional(),
+          items: z.array(z.object({ email: encrypted(z.email(), userKey) })),
+          age: z.int(),
+        }),
+      }))
+      .withEventHandlers((state) => ({
+        onUserRegistered({ payload }) {
+          expectTypeOf(payload.name).toEqualTypeOf<EncryptedValue>()
+          expectTypeOf(payload.email).toEqualTypeOf<EncryptedValue | null>()
+          expectTypeOf(payload.nickname).toEqualTypeOf<
+            EncryptedValue | undefined
+          >()
+          expectTypeOf(payload.items).toEqualTypeOf<
+            { email: EncryptedValue }[]
+          >()
+          expectTypeOf(payload.age).toEqualTypeOf<number>()
+          // @ts-expect-error aggregates must not base decisions on encrypted fields
+          payload.name.toUpperCase()
+          state.name = payload.name
+        },
+      }))
   })
 })
