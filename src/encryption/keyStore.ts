@@ -35,6 +35,10 @@ export interface KeyStore {
 /** Tells other instances that a key ID's key was destroyed. */
 export interface KeyInvalidationBus {
   publish(keyId: string): Promise<void>
+  /**
+   * Delivers published key IDs to `handler`, including this instance's own.
+   * Called again with the same handler if a previous call failed.
+   */
   subscribe(handler: (keyId: string) => void): void | Promise<void>
 }
 

@@ -80,6 +80,35 @@ Change the grace period with `masterKeyGracePeriod` (milliseconds). It must be l
   Rolling back to a release that only knows `<old>` after the grace period has passed fails to initialize, because keys are then wrapped with `<new>`.
 </Aside>
 
+### Destroying keys on multiple instances
+
+Every instance caches the data keys it uses. With more than one instance, pass `redisKeyInvalidation` so `destroyKey()` on one instance reaches all of them:
+
+```typescript
+import { redisKeyInvalidation, redisLock } from '@requence/event-sourcing/redis'
+import Redis from 'ioredis'
+
+const redis = new Redis(process.env.REDIS_URL)
+
+const eventStore = createEventStore({
+  database: db,
+  aggregateRoots: [userAggregateRoot],
+  lock: redisLock(redis),
+  encryption: {
+    masterKeys: process.env.MASTER_KEYS,
+    keyStore: drizzleKeyStore(db),
+    invalidation: redisKeyInvalidation(redis),
+  },
+})
+```
+
+It publishes the destroyed key ID on the `event-sourcing:keys:destroyed` channel (change it with `{ channel }`) and subscribes on a duplicate of the client. Call `close()` on it at shutdown to close that connection. When an instance receives a key ID, it evicts the key from its cache and deletes the snapshots of its own projections that use snapshots and handle an encrypted field.
+
+Redis pub/sub does not store messages: an instance that is disconnected while a key is destroyed misses the message.
+
+- Cached keys expire after `keyCacheTtl` milliseconds (5 minutes by default), so a missed message keeps a destroyed key usable for at most that long. Set it to `false` to keep keys until they are evicted.
+- Snapshots are not covered by the TTL. Snapshots of a projection that is only registered on the instance that missed the message stay in place and may hold the destroyed plaintext. Call `destroyKey()` again on an instance that registers that projection, or delete its snapshots, if that instance was disconnected.
+
 till on the old key fail to read keys that aren't cached yet. Plan a short maintenance window.
 </Aside>
 
