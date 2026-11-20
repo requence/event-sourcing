@@ -56,3 +56,4 @@ export type {
   WrappedKey,
   KeyInvalidationBus,
 } from './encryption/keyStore.ts'
+export type { EncryptedValue } from './encryption/crypto.ts'

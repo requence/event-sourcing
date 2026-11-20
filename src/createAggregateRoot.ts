@@ -4,14 +4,16 @@ import { deepEqual } from 'fast-equals'
 import { z } from 'zod/v4'
 
 import type {
+  AppendableEvent,
   EmitEvents,
   InternalAppendEvents,
   LoadEvents,
+  SealPayload,
 } from './createEventStore.ts'
 import { getProcessManagerInfo } from './createProcessManager.ts'
 import {
   type EncryptedField,
-  type Plain,
+  type Sealed,
   encrypted,
   findEncryptedFields,
 } from './encryption/schema.ts'
@@ -33,7 +35,6 @@ import createSnapshotGenerator, {
 import { clone } from './superjson.ts'
 import type { Transaction, TransactionDelay } from './transaction.ts'
 import type {
-  BaseInputEvent,
   BaseOutputEvent,
   EventTemplate,
   Keys,
@@ -88,9 +89,9 @@ type BaseInternalEvent<
 type InternalEvent<Event extends EventTemplate> = Prettify<
   {
     [K in Event as K['version']]: Omit<
-      // aggregates see encrypted fields as plain values for now; #21 changes
-      // this to the opaque encrypted value
-      BaseInternalEvent<K['type'], K['version'], Plain<z.output<K['schema']>>>,
+      // aggregates never see plaintext of encrypted fields, only the opaque
+      // EncryptedValue that is stored
+      BaseInternalEvent<K['type'], K['version'], Sealed<z.output<K['schema']>>>,
       'createdAt' | 'position' | 'streamVersion'
     > & {
       // only set when folding persisted events (stream loading/replay);
@@ -99,6 +100,23 @@ type InternalEvent<Event extends EventTemplate> = Prettify<
       position?: number
     }
   }[Event['version']]
+>
+
+/** A stored event as an aggregate root folds it: encrypted fields sealed. */
+type SealedOutputEvent<Event extends EventTemplate> = Prettify<
+  {
+    [K in Event as K['version']]: BaseOutputEvent<
+      K['type'],
+      K['version'],
+      Sealed<z.output<K['schema']>>
+    >
+  }[Event['version']]
+>
+
+type SealedOutputEvents<Event extends EventTemplate> = Prettify<
+  {
+    [E in Event as E['type']]: SealedOutputEvent<E>
+  }[Event['type']]
 >
 
 type InternalEventHandlers<Events extends EventTemplate> = {
@@ -363,7 +381,7 @@ export type AggregateRootApi<
   >
   loadStream: (
     id: string,
-    filter?: (event: OutputEvents<Events>) => MaybePromise<boolean>,
+    filter?: (event: SealedOutputEvents<Events>) => MaybePromise<boolean>,
   ) => Stream<Commands, State>
   newStream: (id?: string) => Stream<Commands, State>
 
@@ -381,6 +399,7 @@ export type AggregateRootApi<
 export type InternalAggregateRootApi = {
   linkEventStore: (
     loadEvents: LoadEvents,
+    sealPayload: SealPayload,
     appendEvents: InternalAppendEvents,
     emitEvents: EmitEvents,
     transaction: Transaction,
@@ -395,6 +414,8 @@ export type InternalAggregateRootApi = {
   ) => readonly EncryptedField[]
   /** Whether any version of any event declares an encrypted field. */
   readonly hasEncryptedFields: boolean
+  /** Whether any version of `eventType` declares an encrypted field. */
+  eventHasEncryptedFields: (eventType: string) => boolean
   readonly type: string
 }
 
@@ -433,6 +454,7 @@ export function createAggregateRoot<Name extends string>(type: Name) {
   ) => InternalEventHandlers<any> = () => ({})
 
   let loadEvents!: LoadEvents
+  let sealPayload!: SealPayload
   let appendEvents!: InternalAppendEvents
   let emitEvents!: EmitEvents
   let snapshots: AggregateRootSnapshotMethods | undefined
@@ -556,7 +578,7 @@ export function createAggregateRoot<Name extends string>(type: Name) {
       releaseLock()
     }
 
-    const processEvents = async (events: BaseInputEvent[]) => {
+    const processEvents = async (events: AppendableEvent[]) => {
       if (!appendEvents) {
         throw new Error(
           `aggregate root ${type} is not linked to an event store`,
@@ -601,7 +623,7 @@ export function createAggregateRoot<Name extends string>(type: Name) {
       releaseLock = lock.release
       extendLock = lock.extend
       lockTtl = lock.ttl
-      return [] as Error | BaseInputEvent[]
+      return [] as Error | AppendableEvent[]
     })
 
     // A replay is the library's own work and takes as long as the stream is
@@ -689,10 +711,20 @@ export function createAggregateRoot<Name extends string>(type: Name) {
 
                   unwrappedEvent.payload = result.data
 
-                  return {
+                  const validatedEvent: AppendableEvent = {
                     ...unwrappedEvent,
                     schemaVersion: latestVersion,
                   }
+                  // encrypted before the aggregate's handlers run, so they
+                  // fold the same ciphertext that is stored
+                  const sealedPayload = await sealPayload(
+                    { stream: type, id: streamId },
+                    validatedEvent,
+                  )
+                  if (sealedPayload !== validatedEvent.payload) {
+                    validatedEvent.sealedPayload = sealedPayload
+                  }
+                  return validatedEvent
                 }),
               )
 
@@ -712,8 +744,13 @@ export function createAggregateRoot<Name extends string>(type: Name) {
                   }
                 }
 
+                const { sealedPayload, ...plainEvent } = event
                 await eventHandlers[`on${event.type}`]?.({
-                  ...event,
+                  ...plainEvent,
+                  payload:
+                    sealedPayload !== undefined
+                      ? sealedPayload
+                      : plainEvent.payload,
                   streamId,
                   streamType: type,
                 })
@@ -1041,8 +1078,9 @@ export function createAggregateRoot<Name extends string>(type: Name) {
       }).commands as any
     },
 
-    linkEventStore(load, append, emit, trans, lock, snap) {
+    linkEventStore(load, seal, append, emit, trans, lock, snap) {
       loadEvents = load
+      sealPayload = seal
       appendEvents = append
       emitEvents = emit
       transaction = trans
@@ -1054,6 +1092,14 @@ export function createAggregateRoot<Name extends string>(type: Name) {
     },
     getEncryptedFields(eventType, version) {
       return encryptedFields.get(eventType)?.get(version) ?? []
+    },
+    eventHasEncryptedFields(eventType) {
+      return (
+        encryptedFields
+          .get(eventType)
+          ?.values()
+          .some((fields) => fields.length > 0) ?? false
+      )
     },
     get hasEncryptedFields() {
       return encryptedFields

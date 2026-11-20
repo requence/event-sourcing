@@ -1,3 +1,5 @@
+import { deepEqual } from 'fast-equals'
+
 import type {
   AggregateRootApi,
   AggregateRootSnapshotMethods,
@@ -71,11 +73,28 @@ type AppendEvents = (
   expectedVersion: number,
 ) => MaybePromise<BaseOutputEvent[]>
 
+/**
+ * An event on its way from an aggregate root to the driver. `payload` is the
+ * validated plaintext; `sealedPayload`, if set, is the same payload with its
+ * encrypted fields already encrypted, exactly as the aggregate's own event
+ * handlers saw it.
+ */
+export type AppendableEvent = BaseInputEvent & { sealedPayload?: unknown }
+
 export type InternalAppendEvents = (
   streamId: StreamId,
-  events: BaseInputEvent[],
+  events: AppendableEvent[],
   expectedVersion: number,
 ) => MaybePromise<BaseOutputEvent[]>
+
+/**
+ * Encrypts the encrypted fields of a validated plaintext event payload.
+ * Returns the payload itself if the event has no encrypted fields.
+ */
+export type SealPayload = (
+  streamId: StreamId,
+  event: BaseInputEvent,
+) => Promise<unknown>
 
 export type EmitEvents = (events: BaseOutputEvent[]) => Promise<void>
 
@@ -218,6 +237,9 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
     aggregateRootsByType
       .get(streamType)
       ?.getEncryptedFields(eventType, schemaVersion) ?? []
+  const eventHasEncryptedFields = (streamType: string, eventType: string) =>
+    aggregateRootsByType.get(streamType)?.eventHasEncryptedFields(eventType) ??
+    false
   const rootsWithEncryptedFields = internalAggregateRoots
     .filter((aggregateRoot) => aggregateRoot.hasEncryptedFields)
     .map((aggregateRoot) => aggregateRoot.type)
@@ -299,6 +321,33 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
     return decryptor ? decryptor.decryptStream(events) : events
   }
 
+  // Aggregate roots fold events as stored: encrypted fields stay ciphertext,
+  // so aggregate state (and its snapshots) never holds plaintext and replays
+  // the same before and after a key is destroyed.
+  const loadSealedEvents: LoadEvents = (select, range) => {
+    assertInitializing()
+    assertEncryptionConfigured()
+    return params.loadEvents(select, range)
+  }
+
+  const sealPayload: SealPayload = async (streamId, event) => {
+    const fields = getEncryptedFields(
+      streamId.stream,
+      event.type,
+      event.schemaVersion,
+    )
+    if (fields.length === 0) {
+      return event.payload
+    }
+    assertEncryptionConfigured()
+    return encryptEventPayload(
+      keyManager!,
+      fields,
+      { streamId: streamId.id, streamType: streamId.stream },
+      event,
+    )
+  }
+
   let exclusiveAppendEventsChain: Promise<any> = initialized
   const appendEvents: InternalAppendEvents = async (
     streamId,
@@ -313,8 +362,8 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
       }
       await new Promise((resolve) => setImmediate(resolve)) // edge case for sync setup, see 'can execute after effect' test
 
-      const processedEvents = events.map((rawEvent) => {
-        const event = structuredClone(rawEvent)
+      const processedEvents = events.map(({ sealedPayload, ...rawEvent }) => {
+        const event: AppendableEvent = structuredClone(rawEvent)
         if (params.postProcessEvent) {
           const wrappedEvent = wrappedEventBuilder(event) as WrappedEvent<any>
           const { aggregateRoot } = aggregatRootsByEvents.get(event.type)!
@@ -327,29 +376,30 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
           Object.assign(event, processedEvent)
         }
 
+        // Store the ciphertext the aggregate already folded, so its state
+        // matches a later replay. Only a payload changed by postProcessEvent
+        // is encrypted anew.
+        if (
+          sealedPayload !== undefined &&
+          deepEqual(event.payload, rawEvent.payload)
+        ) {
+          event.sealedPayload = sealedPayload
+        }
+
         return event
       })
 
       // after postProcessEvent: the driver only ever receives ciphertext
-      if (keyManager) {
-        await Promise.all(
-          processedEvents.map(async (event) => {
-            const fields = getEncryptedFields(
-              streamId.stream,
-              event.type,
-              event.schemaVersion,
-            )
-            if (fields.length > 0) {
-              event.payload = await encryptEventPayload(
-                keyManager,
-                fields,
-                { streamId: streamId.id, streamType: streamId.stream },
-                event,
-              )
-            }
-          }),
-        )
-      }
+      await Promise.all(
+        processedEvents.map(async (event) => {
+          const { sealedPayload, ...plainEvent } = event
+          delete event.sealedPayload
+          event.payload =
+            sealedPayload !== undefined
+              ? sealedPayload
+              : await sealPayload(streamId, plainEvent)
+        }),
+      )
 
       return params.appendEvents(streamId, processedEvents, expectedVersion)
     })
@@ -376,7 +426,8 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
     })
 
     aggregateRoot.linkEventStore(
-      loadEvents,
+      loadSealedEvents,
+      sealPayload,
       appendEvents,
       emitEvents,
       transaction,
@@ -424,6 +475,16 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
       events: Array.from(events),
     }))
   }
+
+  // `null` stands for a global event handler, which receives every event
+  const handlesEncryptedFields = (streamEvents: StreamEvents[] | null) =>
+    streamEvents === null
+      ? rootsWithEncryptedFields.length > 0
+      : streamEvents.some(({ stream, events }) =>
+          events.some((eventType) =>
+            eventHasEncryptedFields(stream, eventType),
+          ),
+        )
 
   const initialize = async () => {
     assertEncryptionConfigured()
@@ -584,6 +645,23 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
       }
       // evicts the local cache before resolving
       await keyManager.destroy(keyId)
+
+      // Projection state may hold plaintext. Snapshots of every projection
+      // that handles an encrypted field are dropped, so they are rebuilt
+      // from events, where the destroyed fields read as null.
+      const snapshot = params.projectionSnapshot
+      if (snapshot) {
+        await Promise.all(
+          projections
+            .entries()
+            .filter(
+              ([, projection]) =>
+                projection.hasSnapshots() &&
+                handlesEncryptedFields(projection.getRelatedStreamEvents()),
+            )
+            .map(([name]) => snapshot.delete({ projection: name })),
+        )
+      }
     },
     async decryptEvent(event) {
       assertEncryptionConfigured()

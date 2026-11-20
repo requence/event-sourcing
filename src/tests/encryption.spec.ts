@@ -7,7 +7,7 @@ import { z } from 'zod/v4'
 
 import { createAggregateRoot } from '../createAggregateRoot.ts'
 import type { EncryptionOptions } from '../createEventStore.ts'
-import { isEncryptedValue } from '../encryption/crypto.ts'
+import { type EncryptedValue, isEncryptedValue } from '../encryption/crypto.ts'
 import type { KeyStore } from '../encryption/keyStore.ts'
 import { DecryptionError } from '../errors.ts'
 import type { Event } from '../index.ts'
@@ -447,5 +447,185 @@ describe('encryption', () => {
     await expect(eventStore.destroyKey('user:1')).rejects.toThrow(
       /no encryption configured/,
     )
+  })
+})
+
+describe('encryption and snapshots', () => {
+  function createProfileAggregate() {
+    return createAggregateRoot('profiles')
+      .withInitialState({
+        email: null as EncryptedValue | null,
+        name: null as string | null,
+      })
+      .withEvents(({ encrypted }) => ({
+        ProfileCreated: z.object({ email: encrypted(z.email(), userKey) }),
+        ProfileRenamed: z.object({ name: z.string() }),
+      }))
+      .withEventHandlers((state) => ({
+        onProfileCreated({ payload }) {
+          state.email = payload.email
+        },
+        onProfileRenamed({ payload }) {
+          state.name = payload.name
+        },
+      }))
+      .withSnapshots((state, generate, { z }) =>
+        generate
+          .every(1)
+          .schema(z.object({ email: z.unknown(), name: z.string().nullable() }))
+          .capture(() => ({ ...state }))
+          .apply((snapshot) => {
+            Object.assign(state, snapshot.state)
+          }),
+      )
+      .withCommands((state, event) => ({
+        create(email: string) {
+          return event('ProfileCreated', { email })
+        },
+        rename(name: string) {
+          return event('ProfileRenamed', { name })
+        },
+      }))
+  }
+
+  it('hands aggregate handlers the stored encrypted value, never plaintext', async () => {
+    const aggregate = createProfileAggregate()
+    const { pseudoEventStore, pseudoAggregateRootSnapshotStore } =
+      setupEventStore(aggregate, { encryption: encryptionOptions() })
+
+    const state = await aggregate
+      .newStream('p1')
+      .create('ada@example.com')
+      .rename('Ada')
+      .settled()
+      .then((stream) => stream.state())
+
+    expect(isEncryptedValue(state.email)).toBe(true)
+    // the very ciphertext that was stored, so a replay folds the same state
+    expect(state.email).toEqual((pseudoEventStore[0]!.payload as any).email)
+
+    const snapshots = JSON.stringify([
+      ...pseudoAggregateRootSnapshotStore.values(),
+    ])
+    expect(pseudoAggregateRootSnapshotStore.size).toBe(1)
+    expect(snapshots).not.toContain('ada@example.com')
+  })
+
+  it('folds the same aggregate state before and after destroyKey', async () => {
+    const aggregate = createProfileAggregate()
+    const { eventStore, pseudoAggregateRootSnapshotStore } = setupEventStore(
+      aggregate,
+      { encryption: encryptionOptions() },
+    )
+
+    const created = await aggregate
+      .newStream('p1')
+      .create('ada@example.com')
+      .rename('Ada')
+      .settled()
+      .then((stream) => stream.state())
+
+    expect(pseudoAggregateRootSnapshotStore.size).toBe(1)
+    const snapshots = new Map(pseudoAggregateRootSnapshotStore)
+    const load = () => aggregate.loadStream('p1').state()
+    const loadFromEvents = async () => {
+      pseudoAggregateRootSnapshotStore.clear()
+      return load()
+    }
+    const loadFromSnapshot = async () => {
+      snapshots.forEach((snapshot, key) =>
+        pseudoAggregateRootSnapshotStore.set(key, snapshot),
+      )
+      return load()
+    }
+
+    const before = {
+      events: await loadFromEvents(),
+      snapshot: await loadFromSnapshot(),
+    }
+    await eventStore.destroyKey('user:p1')
+    const after = {
+      events: await loadFromEvents(),
+      snapshot: await loadFromSnapshot(),
+    }
+
+    expect(before).toEqual({ events: created, snapshot: created })
+    expect(after).toEqual(before)
+  })
+
+  it('drops snapshots of projections handling encrypted fields on destroyKey', async () => {
+    const aggregate = createCustomerAggregate()
+    const { eventStore, pseudoEventStore, pseudoProjectionSnapshotStore } =
+      setupEventStore(aggregate, { encryption: encryptionOptions() })
+
+    const emails = new Map<string, string | null>()
+    const names = new Map<string, string>()
+    const emailProjection = eventStore
+      .createProjection('emails')
+      .withEventHandlers({
+        onCustomerRegistered(event) {
+          emails.set(event.streamId, event.payload.email)
+        },
+      })
+      .withSnapshots((s) =>
+        s
+          .every(1)
+          .schema(z.string().nullable())
+          .capture((event) => emails.get(event.streamId) ?? null)
+          .apply((snapshot) => {
+            emails.set(snapshot.projectionId, snapshot.state)
+          }),
+      )
+      .withReplay({
+        deleteAll: () => emails.clear(),
+        deleteOne: (id) => void emails.delete(id),
+      })
+    // handles no encrypted field: its snapshots survive
+    eventStore
+      .createProjection('names')
+      .withEventHandlers({
+        onCustomerRenamed(event) {
+          names.set(event.streamId, event.payload.name)
+        },
+      })
+      .withSnapshots((s) =>
+        s
+          .every(1)
+          .schema(z.string())
+          .capture((event) => names.get(event.streamId)!)
+          .apply((snapshot) => {
+            names.set(snapshot.projectionId, snapshot.state)
+          }),
+      )
+
+    await aggregate
+      .newStream('c1')
+      .register('Ada', 'ada@example.com')
+      .rename('Ada L.')
+      .settled()
+    await aggregate.newStream('c2').register('Bob', 'bob@example.com').settled()
+
+    const snapshotsOf = (projection: string) =>
+      Array.from(pseudoProjectionSnapshotStore).filter(
+        (snapshot) => snapshot.projectionType === projection,
+      )
+    expect(JSON.stringify(snapshotsOf('emails'))).toContain('ada@example.com')
+    expect(snapshotsOf('names')).toHaveLength(1)
+
+    await eventStore.destroyKey('user:c1')
+
+    expect(snapshotsOf('emails')).toHaveLength(0)
+    expect(snapshotsOf('names')).toHaveLength(1)
+
+    // without the snapshot, replaying the stream folds the events again
+    emails.delete('c1')
+    await emailProjection.replayUntil('c1', pseudoEventStore.at(-1)!.position)
+    expect(emails.get('c1')).toBeNull()
+
+    await eventStore.rebuild()
+    expect(Object.fromEntries(emails)).toEqual({
+      c1: null,
+      c2: 'bob@example.com',
+    })
   })
 })
