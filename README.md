@@ -13,6 +13,7 @@ Build resilient, auditable systems by storing every state change as an immutable
 - **Projections** — build query-optimized read models from events, with full replay support.
 - **Process Managers** — coordinate workflows across multiple aggregates.
 - **Event Listeners** — react to events with lightweight, stateless side effects.
+- **Encrypted fields & crypto-shredding** — mark event fields with `encrypted()` to store them encrypted under a per-key-ID data key, and make them unreadable for good with `destroyKey()`, e.g. for erasure requests, tenant offboarding or retention periods. See [Encrypted Fields](https://event-sourcing.docs.requence.cloud/concepts/06-encrypted-fields/).
 - **Storage Adapters** — swap between an in-memory store (great for testing), PostgreSQL via Drizzle, or SurrealDB.
 - **Type-Safe Events** — leverage Zod schemas and TypeScript for compile-time and runtime guarantees on every event shape.
 

@@ -1,0 +1,160 @@
+---
+title: Encrypted Fields
+description: Encrypt single event fields, read them back in handlers, and make them unreadable for good by destroying their key (crypto-shredding).
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+## The problem
+
+Events are immutable. The library never updates or deletes them, and that is what makes the event log a reliable history. Some data does not fit that model:
+
+- personal data that has to be erased when the person asks for it;
+- secrets the app has to read back later, such as API tokens or OAuth refresh tokens, which should not sit in plaintext in the database and its backups;
+- data of a tenant that leaves;
+- data that may only be kept for a fixed retention period.
+
+Encrypted fields solve this without touching the event log. You mark a field as encrypted, and the library stores only ciphertext in the event. To make the data unreadable, you destroy its key. The events stay as they are, but the field can never be decrypted again, including in future replays. This is called **crypto-shredding**.
+
+## How it works
+
+```typescript
+import { createAggregateRoot } from '@requence/event-sourcing'
+
+export const customer = createAggregateRoot('customer')
+  .withInitialState({ registered: false })
+  .withEvents(({ z, encrypted }) => ({
+    CustomerRegistered: z.object({
+      name: encrypted(z.string(), { keyId: ({ streamId }) => `user:${streamId}` }),
+      email: encrypted(z.email(), { keyId: ({ streamId }) => `user:${streamId}` }),
+      country: z.string(),
+    }),
+  }))
+  .withEventHandlers((state) => ({
+    onCustomerRegistered() {
+      state.registered = true
+    },
+  }))
+  .withCommands((state, event) => ({
+    register(data: { name: string; email: string; country: string }) {
+      if (state.registered) {
+        throw new Error('Customer is already registered')
+      }
+      return event('CustomerRegistered', data)
+    },
+  }))
+```
+
+- Every encrypted field has a **key ID**, returned by its `keyId` resolver. Here, all personal fields of a customer share the key ID `user:<streamId>`.
+- Each key ID gets its own random 256-bit **data key**, created the first time a value is encrypted under it. Values are encrypted with AES-256-GCM. The key ID is bound to the ciphertext, so a value cannot be moved to another key ID unnoticed.
+- Data keys are never stored in plaintext. They are encrypted ("wrapped") with a **master key** that only your app knows, and stored in a key store next to your events (**envelope encryption**). The master key never reaches the database.
+- [`eventStore.destroyKey(keyId)`](/reference/01-create-event-store/#destroykeykeyid) deletes the wrapped data key. From then on, every field encrypted under that key ID reads as `null`.
+
+Unencrypted fields, such as `country` above, stay readable, so the event history, statistics and replays keep working after a key was destroyed.
+
+The event store needs the `encryption` option as soon as an aggregate root declares an encrypted field. Without it, the store refuses to initialize and never appends plaintext:
+
+```typescript
+import { createEventStore, memoryKeyStore } from '@requence/event-sourcing/memory'
+import { customer } from './customer'
+
+const eventStore = createEventStore({
+  aggregateRoots: [customer],
+  encryption: {
+    masterKeys: process.env.MASTER_KEYS,
+    keyStore: memoryKeyStore(),
+  },
+})
+```
+
+Each driver ships a persistent key store: [`drizzleKeyStore`](/drivers/03-drizzle/#encryption-keys) and [`surrealKeyStore`](/drivers/04-surrealdb/#encryption-keys). Generate a master key with:
+
+```bash
+openssl rand -base64 32
+```
+
+<Aside type="note">
+  Without a master key, the library uses a fixed, insecure development key and logs a warning. When `NODE_ENV` is `production`, a missing master key is an error.
+</Aside>
+
+## Choosing key IDs
+
+The key ID decides what disappears together. Destroying a key ID makes every field encrypted under it unreadable, across all events and all aggregate roots. Pick it by asking: *what has to become unreadable at the same time?*
+
+| Use case | Key ID | Destroyed when |
+|---|---|---|
+| Personal data, erasable on request | `user:<id>` | The person asks for erasure. |
+| Secrets the app reads back (API tokens, OAuth refresh tokens) | `tenant:<id>` or `integration:<id>` | The tenant leaves or the integration is removed. |
+| Tenant offboarding | `tenant:<id>` | The tenant's contract ends. |
+| Retention periods | `retention:<companyId>:<year>` | The retention period for that year ends. |
+
+The resolver receives the stream and the validated payload, so a key ID can depend on the event's content:
+
+```typescript
+.withEvents(({ z, encrypted }) => ({
+  InvoiceIssued: z.object({
+    companyId: z.string(),
+    fiscalYear: z.int(),
+    customerName: encrypted(z.string(), {
+      keyId: ({ payload }) => `retention:${payload.companyId}:${payload.fiscalYear}`,
+    }),
+  }),
+}))
+```
+
+A field has exactly one key ID. If data is subject to two rules, for example erasure on request *and* a retention period, decide which one governs it.
+
+After `destroyKey()`, a new event with the same key ID gets a fresh data key. Old values stay unreadable, new ones are readable again.
+
+<Aside type="caution">
+  **Passwords are not a use case.** Never encrypt passwords: anyone with the key can read them. Hash them with a password hashing function such as argon2 or bcrypt, and store only the hash.
+</Aside>
+
+## Alternative: keep the data out of events
+
+Encryption is not the only option. You can keep confidential data in an ordinary, mutable table and only put its ID into events. Deleting the row deletes the data.
+
+| Prefer a mutable table when… | Prefer encrypted fields when… |
+|---|---|
+| the data changes often or has to be searched, sorted or filtered; | the data is part of what happened and belongs into the event; |
+| single values have to be corrected or deleted; | projections, process managers or listeners need it, also in replays; |
+| the data is large (files, documents). | you want one mechanism for erasure, offboarding and retention. |
+
+Both can be combined: keep searchable data in a table, and encrypted fields for data that belongs to the history.
+
+## What handlers see
+
+| Where | Type of an encrypted field | Value |
+|---|---|---|
+| Commands (`event('…', payload)`) | `T` | Plaintext. Encrypted before the event is stored. |
+| Aggregate event handlers, snapshots, `loadStream` filters | `EncryptedValue` | The stored ciphertext, never plaintext. |
+| Projections, process managers, event listeners | `T \| null` | Plaintext, or `null` once the key was destroyed. |
+| [`eventStore.decryptEvent(event)`](/reference/01-create-event-store/#decrypteventevent) | `T \| null` | Same as above, for raw events, e.g. exports. |
+
+Aggregates never see plaintext. Their state and snapshots therefore hold no confidential data, and they fold the same state before and after a key is destroyed.
+
+## Rules
+
+- **Always handle `null`.** Every encrypted field can turn into `null` in a later replay. Read models need nullable columns for them.
+- **Never base aggregate decisions on encrypted fields.** Aggregates only see ciphertext. If a rule depends on a value, for example "email must be unique", check it in a read model before calling the command, or keep a separate, unencrypted fact (`emailVerified: boolean`) in the event.
+- **Process managers and listeners must skip side effects when a value is `null`.** A replay or refresh after an erasure must not send an email to `null`, and must not fail on it either.
+- **Don't log decrypted payloads.** Logs, error trackers and analytics tools receive plaintext if you pass them events from handlers.
+- **`destroyKey()` does not change your read models.** It only drops [projection snapshots](/reference/03-create-projection/#withsnapshotshandler) of projections that handle an encrypted field. Remove the data from your read models yourself, for example with an erasure event that your projections handle, or by replaying them.
+
+<Aside type="caution" title="What your app is responsible for">
+  Encrypted fields are a building block. The library does not by itself make an app GDPR-compliant. Your app is responsible for:
+
+  - **Deciding what to encrypt.** Only fields marked with `encrypted()` are encrypted. Values that were stored before a field was marked stay in plaintext.
+  - **Managing the master key.** Keep it in a secret manager, never in the repository or the database. Generate it with `openssl rand -base64 32`. Losing it makes every encrypted field unreadable.
+  - **Backups.** Database backups still contain the wrapped keys of destroyed key IDs. Together with the master key, a backup can decrypt them. Limit how long backups are kept, and destroy the keys again after restoring one.
+  - **Metadata and IDs.** `metadata`, `actorId`, stream IDs and event types are never encrypted. Use opaque IDs there and keep confidential data out of them.
+  - **Search.** Encrypted fields cannot be searched or indexed in the event store. Search your read models instead.
+  - **Copies.** Read models, caches, search indexes, logs and exports hold their own copies of the plaintext. Your erasure process has to cover them.
+  - **Legal review.** Whether crypto-shredding satisfies erasure obligations in your jurisdiction, and how it interacts with retention duties, is a legal question. Clarify it with your data protection officer.
+</Aside>
+
+## Learn more
+
+- [Personal Data and Erasure](/guides/02-personal-data/): a complete GDPR example.
+- [`encrypted()` reference](/reference/02-create-aggregate-root/#encrypted-fields): supported positions, versioned events and types.
+- [`encryption` option](/reference/01-create-event-store/#encryption): master keys, key stores and multiple instances.

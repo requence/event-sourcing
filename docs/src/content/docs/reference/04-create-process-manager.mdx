@@ -59,6 +59,10 @@ pm.withEventHandlers((state) => ({
 
 Each handler receives `(event, { refreshing })` where `refreshing` is `true` during a refresh operation.
 
+<Aside type="note">
+  [Encrypted fields](/concepts/06-encrypted-fields/) arrive decrypted, typed as `T | null`: they are `null` once their key was destroyed. Skip side effects such as sending an email when a value is `null`.
+</Aside>
+
 ### `.withAfterEffects(handlers)`
 
 Registers handlers that run **after** all `on{EventName}` handlers have completed. Uses the `after{EventName}` naming convention.

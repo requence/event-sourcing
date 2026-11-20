@@ -13,6 +13,7 @@ import {
   ValidationError,
   EventValidationError,
   CommandError,
+  DecryptionError,
   InfiniteLoopError,
   ProjectionReplayLoopError,
   ProjectionEventHandlerExecutionError,
@@ -58,6 +59,17 @@ Thrown when a Zod schema validation fails (e.g., when loading a snapshot with an
 ### `EventValidationError`
 
 Extends `ValidationError`. Thrown when an event payload fails validation against its registered Zod schema before being appended.
+
+### `DecryptionError`
+
+Thrown when an [encrypted field](/concepts/06-encrypted-fields/) cannot be decrypted although its key exists, for example because the ciphertext was tampered with or moved to another key ID. A destroyed key is not an error: the field then reads as `null`.
+
+| Property | Type | Description |
+|---|---|---|
+| `keyId` | `string` | The key ID of the value. |
+| `path` | `string` | The field's path in the payload, e.g. `addresses[].street`. |
+| `event` | `BaseOutputEvent` | The event being decrypted. |
+| `cause` | `unknown` | The underlying crypto error. |
 
 ### `InfiniteLoopError`
 

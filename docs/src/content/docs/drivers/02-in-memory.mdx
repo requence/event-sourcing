@@ -61,6 +61,25 @@ const eventStore = createEventStore({
 })
 ```
 
+## Encryption keys
+
+`memoryKeyStore` keeps the data keys for [encrypted fields](/concepts/06-encrypted-fields/) in a `Map`. Use it in tests to check that no plaintext is stored and that destroyed keys read as `null`:
+
+```typescript
+import { randomBytes } from 'node:crypto'
+import { createEventStore, memoryKeyStore } from '@requence/event-sourcing/memory'
+
+const eventStore = createEventStore({
+  aggregateRoots: [user],
+  encryption: {
+    masterKeys: randomBytes(32),
+    keyStore: memoryKeyStore(),
+  },
+})
+```
+
+Like everything else in this driver, the keys are lost when the process exits, which makes every encrypted field unreadable. For durable data, use [`drizzleKeyStore`](/drivers/03-drizzle/#encryption-keys) or [`surrealKeyStore`](/drivers/04-surrealdb/#encryption-keys).
+
 ## Features
 
 The in-memory driver provides full support for all event store features:
