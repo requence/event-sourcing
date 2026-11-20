@@ -48,11 +48,29 @@ describe('Projection', () => {
 
     expect(userCount).toBe(1)
     expect(pseudoCheckpointStore.size).toBe(2)
+    // catches up only on the events it handles: UserCreated at position 0
     expect(Array.from(pseudoCheckpointStore)[1]).toMatchObject({
       type: 'projection',
       name: 'userCount',
-      lastEventPosition: 1,
+      lastEventPosition: 0,
     })
+  })
+
+  it('catches up when created after the store started initializing', async () => {
+    const usersAggregate = createUserAggregate()
+    const { eventStore } = setupEventStore(usersAggregate)
+
+    await usersAggregate.newStream().create('Ada').settled()
+
+    let seen: string | undefined
+    eventStore.createProjection('late').withEventHandlers({
+      onUserCreated(event) {
+        seen = event.payload.name
+      },
+    })
+    await eventStore.isReady()
+
+    expect(seen).toBe('Ada')
   })
 
   it('projects multiple versions', async () => {

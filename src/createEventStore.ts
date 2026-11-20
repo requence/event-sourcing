@@ -562,6 +562,19 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
     initialize().catch(() => {})
   })
 
+  // A projection or process manager created after init started gets its
+  // handlers from the builder chain that follows `createProjection(...)` /
+  // `createProcessManager(...)`. `init` derives the events to catch up on
+  // from those handlers, so it waits until the synchronous chain has run.
+  // Live events that arrive meanwhile wait in `apply` until it has caught up.
+  const catchUpLate = (internalApi: {
+    init(catchUp: boolean): Promise<void>
+  }) => {
+    queueMicrotask(() => {
+      internalApi.init(true)
+    })
+  }
+
   const api = {
     createProjection(name) {
       if (projections.has(name)) {
@@ -574,7 +587,7 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
       )
       projections.set(name, internalApi)
       if (initializing) {
-        internalApi.init(true)
+        catchUpLate(internalApi)
       }
       return api
     },
@@ -590,7 +603,7 @@ export function createEventStore<const Root extends AnyAggregateRoot>(
       )
       processManagers.set(name, internalApi)
       if (initializing) {
-        internalApi.init(true)
+        catchUpLate(internalApi)
       }
       return api
     },

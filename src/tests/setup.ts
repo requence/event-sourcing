@@ -101,6 +101,9 @@ export function setupEventStore<const Root extends AnyAggregateRoot>(
       let eventTypes: string[] | null = null
       if (select) {
         const selects = Array.isArray(select) ? select : [select]
+        if (selects.length === 0) {
+          return
+        }
         streamTypes = selects.map((select) => select.stream)
         streamIds = selects
           .map((select) => (isStreamId(select) ? select.id : null))
