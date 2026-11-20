@@ -7,11 +7,11 @@ import type { KeyInvalidationBus, KeyStore } from './keyStore.ts'
 
 /** In-process bus that delivers every message to every subscriber. */
 function memoryBus(): KeyInvalidationBus {
-  const handlers: ((subject: string) => void)[] = []
+  const handlers: ((keyId: string) => void)[] = []
   return {
-    async publish(subject) {
+    async publish(keyId) {
       for (const handler of handlers) {
-        handler(subject)
+        handler(keyId)
       }
     },
     subscribe(handler) {
@@ -23,7 +23,7 @@ function memoryBus(): KeyInvalidationBus {
 const masterKey = generateDataKey()
 
 describe('createKeyManager', () => {
-  it('returns null for a subject without a key', async () => {
+  it('returns null for a key ID without a key', async () => {
     const manager = createKeyManager({ masterKey, keyStore: memoryKeyStore() })
     expect(await manager.getKey('user:1')).toBeNull()
   })
@@ -136,8 +136,8 @@ describe('createKeyManager', () => {
     let releaseGet: () => void = () => {}
     const keyStore: KeyStore = {
       ...inner,
-      async get(subject) {
-        const row = await inner.get(subject)
+      async get(keyId) {
+        const row = await inner.get(keyId)
         await new Promise<void>((resolve) => (releaseGet = resolve))
         return row
       },

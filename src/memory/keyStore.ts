@@ -1,21 +1,21 @@
-import type { KeyStore, WrappedKey } from '../personalData/keyStore.ts'
+import type { KeyStore, WrappedKey } from '../encryption/keyStore.ts'
 
 export function memoryKeyStore(): KeyStore {
   const keys = new Map<string, WrappedKey>()
 
   return {
-    async get(subject) {
-      const key = keys.get(subject)
+    async get(keyId) {
+      const key = keys.get(keyId)
       return key ? { ...key } : null
     },
-    async putIfAbsent(subject, key) {
-      if (!keys.has(subject)) {
-        keys.set(subject, { ...key })
+    async putIfAbsent(keyId, key) {
+      if (!keys.has(keyId)) {
+        keys.set(keyId, { ...key })
       }
-      return { ...keys.get(subject)! }
+      return { ...keys.get(keyId)! }
     },
-    async destroy(subject) {
-      keys.delete(subject)
+    async destroy(keyId) {
+      keys.delete(keyId)
     },
   }
 }

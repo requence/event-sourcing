@@ -13,7 +13,7 @@ const TAG_LENGTH = 16
 
 export type EncryptedValue = {
   $enc: 1
-  subject: string
+  keyId: string
   iv: string
   data: string
 }
@@ -51,7 +51,7 @@ export function seal(
 
 /**
  * Decrypts a value produced by `seal`. Throws if the key, IV, AAD or data
- * do not match (wrong key, wrong subject, tampered ciphertext).
+ * do not match (wrong key, wrong key ID, tampered ciphertext).
  */
 export function open(
   key: Buffer,
@@ -80,7 +80,7 @@ export function open(
   return Buffer.concat([decipher.update(ciphertext), decipher.final()])
 }
 
-const ENCRYPTED_VALUE_KEYS = ['$enc', 'data', 'iv', 'subject']
+const ENCRYPTED_VALUE_KEYS = ['$enc', 'data', 'iv', 'keyId']
 
 export function isEncryptedValue(value: unknown): value is EncryptedValue {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -96,7 +96,7 @@ export function isEncryptedValue(value: unknown): value is EncryptedValue {
   const candidate = value as Record<string, unknown>
   return (
     candidate.$enc === 1 &&
-    typeof candidate.subject === 'string' &&
+    typeof candidate.keyId === 'string' &&
     typeof candidate.iv === 'string' &&
     typeof candidate.data === 'string'
   )
@@ -104,20 +104,20 @@ export function isEncryptedValue(value: unknown): value is EncryptedValue {
 
 /**
  * Serializes `value` with the shared superjson instance (so types registered
- * via `extendTypes` round-trip) and encrypts it with the subject as AAD.
+ * via `extendTypes` round-trip) and encrypts it with the key ID as AAD.
  */
 export function encryptValue(
   key: Buffer,
-  subject: string,
+  keyId: string,
   value: unknown,
 ): EncryptedValue {
   const plaintext = Buffer.from(superjson.stringify(value), 'utf8')
-  return { $enc: 1, subject, ...seal(key, plaintext, subject) }
+  return { $enc: 1, keyId, ...seal(key, plaintext, keyId) }
 }
 
 /** Reverses `encryptValue`. */
 export function decryptValue(key: Buffer, encrypted: EncryptedValue): unknown {
-  const plaintext = open(key, encrypted.iv, encrypted.data, encrypted.subject)
+  const plaintext = open(key, encrypted.iv, encrypted.data, encrypted.keyId)
   return superjson.parse(plaintext.toString('utf8'))
 }
 
@@ -125,31 +125,31 @@ export function generateDataKey(): Buffer {
   return randomBytes(KEY_LENGTH)
 }
 
-function keyAad(subject: string) {
-  return `key:${subject}`
+function keyAad(keyId: string) {
+  return `key:${keyId}`
 }
 
 /** Wraps a data key with the master key. Returns `"<iv>.<data>"`. */
 export function wrapKey(
   masterKey: Buffer,
   dataKey: Buffer,
-  subject: string,
+  keyId: string,
 ): string {
   assertKey(dataKey, 'data key')
-  const { iv, data } = seal(masterKey, dataKey, keyAad(subject))
+  const { iv, data } = seal(masterKey, dataKey, keyAad(keyId))
   return `${iv}.${data}`
 }
 
 export function unwrapKey(
   masterKey: Buffer,
   wrapped: string,
-  subject: string,
+  keyId: string,
 ): Buffer {
   const parts = wrapped.split('.')
   if (parts.length !== 2) {
     throw new Error('invalid wrapped key format')
   }
-  const dataKey = open(masterKey, parts[0]!, parts[1]!, keyAad(subject))
+  const dataKey = open(masterKey, parts[0]!, parts[1]!, keyAad(keyId))
   assertKey(dataKey, 'data key')
   return dataKey
 }
@@ -171,13 +171,13 @@ export function loadMasterKey(secret: string | Buffer | undefined): Buffer {
   if (secret === undefined || secret === '') {
     if (process.env.NODE_ENV === 'production') {
       throw new Error(
-        'personal data master key is missing; it is required when NODE_ENV is "production"',
+        'encryption master key is missing; it is required when NODE_ENV is "production"',
       )
     }
     if (!warnedAboutInsecureKey) {
       warnedAboutInsecureKey = true
       console.warn(
-        'personal data master key is missing; using an insecure development key. Never use this in production.',
+        'encryption master key is missing; using an insecure development key. Never use this in production.',
       )
     }
     return Buffer.from(INSECURE_DEV_KEY)
