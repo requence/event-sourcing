@@ -9,6 +9,12 @@ import type {
   LoadEvents,
 } from './createEventStore.ts'
 import { getProcessManagerInfo } from './createProcessManager.ts'
+import {
+  type EncryptedField,
+  type Plain,
+  encrypted,
+  findEncryptedFields,
+} from './encryption/schema.ts'
 import { getProjectionInfo } from './createProjection.ts'
 import {
   CommandError,
@@ -82,7 +88,9 @@ type BaseInternalEvent<
 type InternalEvent<Event extends EventTemplate> = Prettify<
   {
     [K in Event as K['version']]: Omit<
-      BaseInternalEvent<K['type'], K['version'], z.output<K['schema']>>,
+      // aggregates see encrypted fields as plain values for now; #21 changes
+      // this to the opaque encrypted value
+      BaseInternalEvent<K['type'], K['version'], Plain<z.output<K['schema']>>>,
       'createdAt' | 'position' | 'streamVersion'
     > & {
       // only set when folding persisted events (stream loading/replay);
@@ -288,6 +296,7 @@ export type AggregateRootApi<
       handler: (utils: {
         version: VersionBuilder
         z: typeof z
+        encrypted: typeof encrypted
       }) => EventMap & UppercaseRecord<EventMap>,
     ): Omit<
       AggregateRootApi<
@@ -379,6 +388,11 @@ export type InternalAggregateRootApi = {
     snapshots?: AggregateRootSnapshotMethods,
   ) => void
   eventTypes: string[]
+  /** Encrypted fields of an event schema version, computed at `withEvents`. */
+  getEncryptedFields: (
+    eventType: string,
+    version: number,
+  ) => readonly EncryptedField[]
   readonly type: string
 }
 
@@ -430,6 +444,7 @@ export function createAggregateRoot<Name extends string>(type: Name) {
   ) => Record<string, Command> = () => ({})
 
   const registeredEvents = new Map<string, Map<number, z.ZodType>>()
+  const encryptedFields = new Map<string, Map<number, EncryptedField[]>>()
   let createSnapshotApi:
     | ((
         state: any,
@@ -934,7 +949,11 @@ export function createAggregateRoot<Name extends string>(type: Name) {
     withEvents(handler) {
       const eventMap: BaseEventMap =
         typeof handler === 'function'
-          ? handler({ version: (version, schema) => ({ version, schema }), z })
+          ? handler({
+              version: (version, schema) => ({ version, schema }),
+              z,
+              encrypted,
+            })
           : handler
 
       for (const [type, config] of Object.entries(eventMap)) {
@@ -956,10 +975,18 @@ export function createAggregateRoot<Name extends string>(type: Name) {
             )
           }
 
+          // fails fast on encrypted fields in unsupported positions
+          const fields = findEncryptedFields(
+            schema,
+            `event ${type} (version ${version})`,
+          )
+
           if (!registeredEvents.has(type)) {
             registeredEvents.set(type, new Map())
+            encryptedFields.set(type, new Map())
           }
           registeredEvents.get(type)!.set(version, schema)
+          encryptedFields.get(type)!.set(version, fields)
         }
       }
       return api as any
@@ -1022,6 +1049,9 @@ export function createAggregateRoot<Name extends string>(type: Name) {
     },
     get eventTypes() {
       return Array.from(registeredEvents.keys())
+    },
+    getEncryptedFields(eventType, version) {
+      return encryptedFields.get(eventType)?.get(version) ?? []
     },
     $inferEvents: null as never,
     $inferEvent: null as never,

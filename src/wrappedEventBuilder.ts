@@ -1,5 +1,6 @@
 import type { z } from 'zod/v4'
 
+import type { Plain } from './encryption/schema.ts'
 import type { EventValidationError } from './errors.ts'
 import type {
   BaseInputEvent,
@@ -48,7 +49,7 @@ export function unwrapEvent<E extends EventTemplate = EventTemplate>(
 ) {
   return getInternals(event).event as {
     [K in E as K['type']]: Omit<
-      BaseInputEvent<K['type'], z.output<K['schema']>>,
+      BaseInputEvent<K['type'], Plain<z.output<K['schema']>>>,
       'schemaVersion'
     >
   }[E['type']]
