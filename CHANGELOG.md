@@ -1,5 +1,25 @@
 # @requence/event-sourcing
 
+## 1.6.0
+
+### Minor Changes
+
+- [#28](https://github.com/requence/event-sourcing/pull/28) [`35b1371`](https://github.com/requence/event-sourcing/commit/35b1371ca6151d883207ae4393537498bdc141b6) Thanks [@Torsten85](https://github.com/Torsten85)! - Add encrypted event fields with crypto-shredding
+
+  Event fields can now be stored encrypted, and destroying their key makes them permanently unreadable while the events themselves stay immutable. Mark a field with `encrypted(schema, { keyId })` in `.withEvents(({ z, encrypted }) => ...)` and pass `encryption` to the event store. Every key ID (for example `user:<id>` or `tenant:<id>`) has its own data key; `store.destroyKey(keyId)` destroys it. Projections, process managers and listeners then receive `null` for the affected fields, and the snapshots of affected projections are dropped so they rebuild without the destroyed values. Aggregate state and aggregate snapshots keep encrypted values sealed, so a snapshot never holds plaintext.
+
+  Values are encrypted with AES-256-GCM, and data keys are stored only wrapped with a master key that never touches the database. `encryption.masterKeys` takes several keys for rotation: append a new key, and existing data keys are rewrapped onto it after `masterKeyGracePeriod`. Key stores are available for every driver: `memoryKeyStore()`, `drizzleKeyStore()` (with the new `encryptionKeys` and `encryptionMasterKeys` tables) and `surrealKeyStore()`. For several instances, `redisKeyInvalidation()` from `@requence/event-sourcing/redis` tells the other instances about a destroyed key, and `keyCacheTtl` bounds how long a destroyed key stays usable on an instance that missed the message. A value that cannot be decrypted for another reason throws the new `DecryptionError`.
+
+  The feature is opt-in: stores without `encryption` behave as before, and there is no new required dependency.
+
+### Patch Changes
+
+- [#28](https://github.com/requence/event-sourcing/pull/28) [`d95ccef`](https://github.com/requence/event-sourcing/commit/d95ccef6b5c055da6733e3d3c2e6914b6f5b97cc) Thanks [@Torsten85](https://github.com/Torsten85)! - Loading an aggregate root from a snapshot no longer applies the snapshot's last event a second time, and snapshots store the stream version after their batch instead of before it. Before, handlers that are not idempotent (such as counters) loaded wrong state, and the next command on a stream loaded from a multi-event snapshot failed with a `ConcurrencyError`. A batch that reaches an `every(n)` boundary now produces one snapshot of the state after its last event, so a snapshot never contains events that come after its `lastEventPosition`.
+
+  New snapshots carry `metadata.format`. Snapshots without it were written by earlier versions and may hold wrong state, so they are ignored on load: the stream is replayed from its first event and the next snapshot replaces the old one. No migration is needed.
+
+- [#28](https://github.com/requence/event-sourcing/pull/28) [`9c87c41`](https://github.com/requence/event-sourcing/commit/9c87c41f655bd594dc5e8fb4d3c74bad2deecfed) Thanks [@Torsten85](https://github.com/Torsten85)! - A projection or process manager created after the event store started initializing, for example after the first command, now catches up on existing events on every driver. It started its catch-up before `.withEventHandlers(...)` was chained, so it asked the driver for an empty selection of streams. SurrealDB and Drizzle loaded nothing, while the memory driver loaded everything and hid the bug. The catch-up now waits until the builder chain has run. Drivers also agree that an empty `loadEvents([])` selection loads no events, while `null` still loads all of them. The storage driver contract covers this case.
+
 ## 1.5.1
 
 ### Patch Changes
