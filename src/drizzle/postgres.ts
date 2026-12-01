@@ -38,7 +38,7 @@ export const events = eventSourcing.table(
     schemaVersion: integer().notNull(),
   },
   (table) => [
-    unique().on(table.streamId, table.streamVersion, table.streamType),
+    unique().on(table.streamId, table.streamType, table.streamVersion),
     index().on(table.streamId, table.streamVersion.desc()),
     index('metadata').using('gin', sql`${table.metadata} jsonb_path_ops`),
     pgPolicy('insert only', {
