@@ -1,5 +1,13 @@
 # @requence/event-sourcing
 
+## 1.7.0
+
+### Minor Changes
+
+- [`dfd8c11`](https://github.com/requence/event-sourcing/commit/dfd8c118baaeba41c4447a87312856d56e5c9da1) Thanks [@Torsten85](https://github.com/Torsten85)! - ioredis 6 is now supported: the `ioredis` peer dependency range is `^5.9.3 || ^6.0.0`. `redisLock` and `redisKeyInvalidation` work unchanged with both major versions.
+
+  ioredis 6 requires Node.js 20 or newer and uses RESP3 by default. Pass `protocol: 2` to the ioredis client to keep the wire protocol of ioredis 5.
+
 ## 1.6.1
 
 ### Patch Changes
